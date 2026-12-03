@@ -557,7 +557,9 @@ func (m *Manager) Status() api.Status {
 			holders[r.Unit] = m.viewLocked(r.ID)
 		}
 	}
-	for _, u := range m.units {
+	held := m.heldComponentsLocked()
+	for i := range m.units {
+		u := &m.units[i]
 		us := api.UnitStatus{
 			Name:         u.Name,
 			Type:         u.Type,
@@ -566,12 +568,15 @@ func (m *Manager) Status() api.Status {
 			Capabilities: u.Capabilities,
 			Active:       holders[u.Name],
 		}
+		if us.Active == nil {
+			us.BlockedBy = blockedBy(u, held)
+		}
 		for _, c := range u.Components {
 			us.Components = append(us.Components, api.ComponentStatus{
 				Name: c.Name, Type: c.Type, Kind: c.Kind, Capabilities: c.Capabilities,
 			})
 		}
-		if us.Active == nil {
+		if us.Active == nil && us.BlockedBy == "" {
 			s.FreeUnits++
 		}
 		s.Units = append(s.Units, us)
@@ -852,6 +857,41 @@ func (m *Manager) unitBusyLocked(name string) bool {
 	return false
 }
 
+// heldComponentsLocked maps each component name held by an active reservation to
+// the unit holding it. Catalog component names are host-unique (the catalog
+// rejects duplicates), so two units that list the same component share one piece
+// of hardware — e.g. a lamp reservable alone and together with a phone. Holding a
+// unit holds all its components, which makes every other unit that shares one of
+// them unavailable until it is released.
+func (m *Manager) heldComponentsLocked() map[string]string {
+	held := map[string]string{}
+	for _, r := range m.items {
+		if r.State != api.StateActive {
+			continue
+		}
+		for i := range m.units {
+			if m.units[i].Name != r.Unit {
+				continue
+			}
+			for _, c := range m.units[i].Components {
+				held[c.Name] = r.Unit
+			}
+		}
+	}
+	return held
+}
+
+// blockedBy returns the unit holding one of u's components, or "" when all
+// of u's components are free. A unit's own active reservation is not a block.
+func blockedBy(u *runner.Unit, held map[string]string) string {
+	for _, c := range u.Components {
+		if h, ok := held[c.Name]; ok && h != u.Name {
+			return h
+		}
+	}
+	return ""
+}
+
 func (m *Manager) anyActiveLocked() bool {
 	for _, r := range m.items {
 		if r.State == api.StateActive {
@@ -958,6 +998,9 @@ func (m *Manager) nextAssignmentLocked() (*runner.Unit, *api.Reservation) {
 	// head-of-line blocking across unit classes); since every freed slot goes to the
 	// earliest runnable waiter by a FIXED key, nothing can be starved by a stream of
 	// later arrivals. Active reservations are never touched (no preemption).
+	// Units sharing a component with an active unit are unavailable too: one piece
+	// of hardware is never handed to two reservations at once.
+	held := m.heldComponentsLocked()
 	now := m.now()
 	for _, r := range m.queuedOrderLocked() {
 		// A waiter whose lease already lapsed has no client behind it: never start an
@@ -970,7 +1013,7 @@ func (m *Manager) nextAssignmentLocked() (*runner.Unit, *api.Reservation) {
 		best := -1
 		bestExtra := 0
 		for i := range m.units {
-			if busy[m.units[i].Name] || !m.unitServesLocked(&m.units[i], r) {
+			if busy[m.units[i].Name] || blockedBy(&m.units[i], held) != "" || !m.unitServesLocked(&m.units[i], r) {
 				continue
 			}
 			if c, ok := m.classCap[m.units[i].Type]; ok && activeByClass[m.units[i].Type] >= c {
