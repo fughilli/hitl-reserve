@@ -228,6 +228,9 @@ type UnitStatus struct {
 	Capabilities []string          `json:"capabilities,omitempty"` // union (components + shared-resource bindings)
 	Components   []ComponentStatus `json:"components,omitempty"`
 	Active       *Reservation      `json:"active"` // this unit's holder, or null if free
+	// BlockedBy names the active unit holding a component this unit shares (so this
+	// unit can't start until it releases); empty when the unit is free or active.
+	BlockedBy string `json:"blocked_by,omitempty"`
 }
 
 // SharedResourceInfo advertises a host-level shared resource (an instrument

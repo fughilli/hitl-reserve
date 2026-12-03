@@ -178,6 +178,9 @@ var overviewTmpl = template.Must(template.New("overview").Parse(`<!doctype html>
 {{if .Active}}
   <td class="busy">busy</td>
   <td><a href="/reservation/{{.Active.ID}}/status.html"><code>{{.Active.ID}}</code></a>{{if .Active.OwnerEmail}} <span class="muted">{{.Active.OwnerEmail}}{{if eq .Active.Actor "agent"}} (agent){{end}}</span>{{else if .Active.Owner}} <span class="muted">{{.Active.Owner}}</span>{{end}}</td>
+{{else if .BlockedBy}}
+  <td class="busy">blocked</td>
+  <td class="muted">shares hardware with <code>{{.BlockedBy}}</code></td>
 {{else}}
   <td class="free">free</td>
   <td class="muted">—</td>

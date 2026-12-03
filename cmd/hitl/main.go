@@ -266,6 +266,8 @@ func cmdStatus(args []string) error {
 			state := "free"
 			if u.Active != nil {
 				state = "BUSY (" + u.Active.Owner + ")"
+			} else if u.BlockedBy != "" {
+				state = "BLOCKED (shares hardware with " + u.BlockedBy + ")"
 			}
 			pin := ""
 			if u.PinOnly {
