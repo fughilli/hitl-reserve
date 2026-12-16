@@ -1,0 +1,26 @@
+load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
+
+go_library(
+    name = "hitl-schedsim_lib",
+    srcs = ["main.go"],
+    importpath = "github.com/fughilli/hitl-reserve/cmd/hitl-schedsim",
+    visibility = ["//visibility:private"],
+    deps = [
+        "//api",
+        "//engine",
+        "//runner",
+    ],
+)
+
+go_binary(
+    name = "hitl-schedsim",
+    embed = [":hitl-schedsim_lib"],
+    visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "hitl-schedsim_test",
+    srcs = ["main_test.go"],
+    embed = [":hitl-schedsim_lib"],
+    deps = ["//api"],
+)

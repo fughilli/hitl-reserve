@@ -89,6 +89,60 @@ type ReserveRequest struct {
 	// that predates priorities (or a human at a keyboard) lands in the dev class. A
 	// daemon that predates priorities ignores the field and stays plain FIFO.
 	Priority string `json:"priority,omitempty"`
+	// Shape, if set, asks for several units at once (see Shape); Unit, UnitType and
+	// RequireCaps must then be empty. Nil means one unit chosen by the fields above.
+	// A daemon that predates shapes ignores it and grants ONE unit, so a shaped
+	// client checks Reservation.Units on activation.
+	Shape *Shape `json:"shape,omitempty"`
+	// EstimateKey names the work for duration estimates (e.g. the test target),
+	// so holds of the same test inform each other. Optional.
+	EstimateKey string `json:"estimate_key,omitempty"`
+}
+
+// Shape is a multi-unit request: every member is granted at once, or none is
+// (no partial holds). See docs/design/colocated-scheduling.md.
+type Shape struct {
+	// Members are the unit specs, each repeated Count times (Count 0 = 1). The
+	// daemon assigns distinct units to all of them.
+	Members []ShapeMember `json:"members"`
+	// Colocation, if set, requires every assigned unit to share one colocation
+	// domain (see Status.Domains).
+	Colocation *Colocation `json:"colocation,omitempty"`
+	// ExpectedSeconds is the client's estimate of the hold, used until the daemon
+	// has history for the EstimateKey. Optional.
+	ExpectedSeconds int `json:"expected_seconds,omitempty"`
+}
+
+// ShapeMember is one member spec of a Shape, with the same meaning as the single
+// unit fields of ReserveRequest.
+type ShapeMember struct {
+	Unit        string   `json:"unit,omitempty"`
+	UnitType    string   `json:"unit_type,omitempty"`
+	RequireCaps []string `json:"require_caps,omitempty"`
+	Count       int      `json:"count,omitempty"`
+}
+
+// Colocation constrains where a shape's units may come from.
+type Colocation struct {
+	// Within is a domain KIND (e.g. "rf": all units share one domain of kind rf)
+	// or a domain NAME (all units are in that domain). "" or "any" = no constraint.
+	Within string `json:"within"`
+}
+
+// Size is the number of units a shape asks for (each member's Count, min 1).
+func (s *Shape) Size() int {
+	if s == nil {
+		return 1
+	}
+	n := 0
+	for _, m := range s.Members {
+		if m.Count > 1 {
+			n += m.Count
+		} else {
+			n++
+		}
+	}
+	return n
 }
 
 // Scheduling classes, highest first. Classes only reorder the QUEUE: an active
@@ -201,6 +255,14 @@ type Reservation struct {
 	Unit string `json:"unit,omitempty"`
 	// UnitType mirrors the landed unit's type (informational).
 	UnitType string `json:"unit_type,omitempty"`
+	// Units, Endpoints and UnitTypes list every unit of a shaped reservation, in
+	// member order (members expanded by Count), once active. Unit, Endpoint and
+	// UnitType above are member 0. Omitted for a single-unit reservation.
+	Units     []string   `json:"units,omitempty"`
+	Endpoints []Endpoint `json:"endpoints,omitempty"`
+	UnitTypes []string   `json:"unit_types,omitempty"`
+	// Size is the number of units the reservation asks for (omitted when 1).
+	Size int `json:"size,omitempty"`
 	// Message carries human-readable context (e.g. why released).
 	Message string `json:"message,omitempty"`
 	// Scratchpad is an ordered log of notes (oldest first) the holder appends to
@@ -316,6 +378,11 @@ type Status struct {
 	// units (default at most 3), or forced by the catalog. A scheduler keeps
 	// scarce units free for work that needs them.
 	ScarceCaps []string `json:"scarce_caps,omitempty"`
+	// Features lists the request features this daemon understands, so a client can
+	// tell before reserving (an older daemon ignores unknown request fields and would
+	// grant a plain reservation): "shape" (shaped multi-unit requests), "quote"
+	// (POST /quote and GET /schedule, planner not off).
+	Features []string `json:"features,omitempty"`
 }
 
 // Maintenance is the cordon/drain state returned by the maintenance endpoints.

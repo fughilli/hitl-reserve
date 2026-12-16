@@ -81,6 +81,11 @@ type Manager struct {
 	want  map[string]string   // id -> pinned unit name ("" = any)
 	typ   map[string]string   // id -> pinned unit type ("" = any)
 	caps  map[string][]string // id -> required capabilities (nil = none)
+	// members are every reservation's unit slots (see shape.go): one for a plain
+	// request (mirroring want/typ/caps, which hold member 0), several for a shaped
+	// one. within is the shape's colocation constraint ("" = none).
+	members map[string][]member
+	within  map[string]string
 
 	// cordoned, when set, stops the admission path from activating any queued
 	// reservation: new reserves still queue and hold a position, active reservations
@@ -107,6 +112,9 @@ type Manager struct {
 	defaultDomains  []string
 	scarceOverrides map[string]bool
 	scarceMax       int
+
+	// lastPersisted is the last queue body written (see persist.go).
+	lastPersisted []byte
 
 	// Capacity accounting (see capacity.go).
 	capsAlias map[string]string
@@ -192,6 +200,7 @@ func New(host string, lease time.Duration, run runner.Runner, opts ...Option) *M
 		host: host, lease: lease, run: run,
 		keys: map[string]string{}, want: map[string]string{},
 		typ: map[string]string{}, caps: map[string][]string{},
+		members: map[string][]member{}, within: map[string]string{},
 		drained: make(chan struct{}),
 		now:     time.Now, aging: map[string]time.Duration{}, defaultHold: DefaultHold,
 		holdEst: map[string]time.Duration{}, progress: map[string]time.Time{},
@@ -211,6 +220,7 @@ func New(host string, lease time.Duration, run runner.Runner, opts ...Option) *M
 	for i := range m.units {
 		m.normalizeUnit(&m.units[i])
 	}
+	m.loadQueue()
 	// Persisted cordon: if the marker survives from a previous run, start cordoned so
 	// a maintenance window holds across the restart it was taken for.
 	if m.markerPath() != "" {
@@ -269,9 +279,14 @@ func newID() string {
 	return hex.EncodeToString(b[:])
 }
 
-// Recover clears any stale environments from a previous run and starts fresh.
+// Recover clears any stale environments from a previous run, then starts whatever
+// the restored queue (see persist.go) can run.
 func (m *Manager) Recover(ctx context.Context) error {
-	return m.run.Cleanup(ctx)
+	err := m.run.Cleanup(ctx)
+	m.mu.Lock()
+	m.reconcileLocked(ctx)
+	m.mu.Unlock()
+	return err
 }
 
 // Reserve enqueues a new reservation and reconciles (may activate it immediately).
@@ -296,22 +311,40 @@ func (m *Manager) Reserve(ctx context.Context, req api.ReserveRequest) *api.Rese
 		CreatedAt:      now,
 		ExpiresAt:      &exp, // queued waiters carry a lease too, so a dead client is reaped
 	}
+	mbs, within, err := membersOf(req)
+	if err != nil {
+		// The daemon validates shapes (Feasible) before calling Reserve; a library
+		// caller gets the error back as a released snapshot.
+		return &api.Reservation{ID: r.ID, Owner: r.Owner, State: api.StateReleased, CreatedAt: now,
+			Priority: class, Message: err.Error()}
+	}
 	m.keys[r.ID] = req.SSHPublicKey
-	if req.Unit != "" {
-		m.want[r.ID] = req.Unit
+	m.members[r.ID] = mbs
+	if within != "" {
+		m.within[r.ID] = within
 	}
-	if req.UnitType != "" {
-		m.typ[r.ID] = req.UnitType
+	if len(mbs) > 1 {
+		r.Size = len(mbs)
 	}
-	if len(req.RequireCaps) > 0 {
-		m.caps[r.ID] = append([]string(nil), req.RequireCaps...)
+	if mbs[0].want != "" {
+		m.want[r.ID] = mbs[0].want
+	}
+	if mbs[0].typ != "" {
+		m.typ[r.ID] = mbs[0].typ
+	}
+	if len(mbs[0].caps) > 0 {
+		m.caps[r.ID] = mbs[0].caps
 	}
 	m.items = append(m.items, r)
 	m.cReservations++
 	m.capOnReserveLocked(r)
 	m.progress[r.ID] = now
-	log.Printf("reserve: id=%s owner=%q class=%s unit=%q type=%q caps=%v queued",
-		r.ID, r.Owner, class, req.Unit, req.UnitType, req.RequireCaps)
+	if req.Shape != nil {
+		log.Printf("reserve: id=%s owner=%q class=%s shape=%s queued", r.ID, r.Owner, class, describeShape(mbs, within))
+	} else {
+		log.Printf("reserve: id=%s owner=%q class=%s unit=%q type=%q caps=%v queued",
+			r.ID, r.Owner, class, req.Unit, req.UnitType, req.RequireCaps)
+	}
 	m.reconcileLocked(ctx)
 	if v := m.viewLocked(r.ID); v != nil {
 		return v
@@ -380,6 +413,7 @@ func (m *Manager) AppendNote(id, author, text string) (*api.Reservation, error) 
 		return nil, ErrNotFound
 	}
 	r.Scratchpad = append(r.Scratchpad, api.Note{Time: m.now(), Author: author, Text: text})
+	m.persistLocked()
 	return m.viewLocked(id), nil
 }
 
@@ -397,6 +431,7 @@ func (m *Manager) SetAnnotation(id, key, val string) (*api.Reservation, error) {
 		r.Annotations = map[string]string{}
 	}
 	r.Annotations[key] = val
+	m.persistLocked()
 	return m.viewLocked(id), nil
 }
 
@@ -414,8 +449,10 @@ func (m *Manager) Release(ctx context.Context, id, reason string) error {
 	m.cReleases++
 	log.Printf("release: id=%s class=%s reason=%q wasActive=%v", id, r.Priority, reason, wasActive)
 	if wasActive {
-		if err := m.run.Stop(ctx, id); err != nil {
-			log.Printf("release: stop environment for %s: %v", id, err)
+		for i := range unitsOf(r) {
+			if err := m.run.Stop(ctx, envID(id, i)); err != nil {
+				log.Printf("release: stop environment %s: %v", envID(id, i), err)
+			}
 		}
 		if r.StartedAt != nil && reason != reasonLeaseExpired {
 			m.recordHoldLocked(r.UnitType, m.now().Sub(*r.StartedAt))
@@ -431,10 +468,12 @@ func (m *Manager) Release(ctx context.Context, id, reason string) error {
 	} else {
 		m.capOnAbandonLocked(r)
 	}
-	unit := r.Unit
+	held := unitsOf(r)
 	m.removeLocked(id)
 	if wasActive {
-		m.markUnitProgressLocked(unit) // the queue is draining for every waiter this unit serves
+		for _, unit := range held {
+			m.markUnitProgressLocked(unit) // the queue is draining for every waiter this unit serves
+		}
 	}
 	m.reconcileLocked(ctx)
 	if wasActive && !m.anyActiveLocked() {
@@ -552,6 +591,7 @@ func (m *Manager) Status() api.Status {
 		MaxConcurrent: m.maxConcurrent,
 		Domains:       m.domainsCopy(),
 		ScarceCaps:    m.scarceCapsLocked(),
+		Features:      m.featuresLocked(),
 	}
 	s.QueueByClass = map[string]int{}
 	s.PriorityAgingSeconds = map[string]int{}
@@ -573,7 +613,10 @@ func (m *Manager) Status() api.Status {
 	holders := map[string]*api.Reservation{}
 	for _, r := range m.items {
 		if r.State == api.StateActive {
-			holders[r.Unit] = m.viewLocked(r.ID)
+			v := m.viewLocked(r.ID)
+			for _, u := range unitsOf(r) {
+				holders[u] = v
+			}
 		}
 	}
 	held := m.heldComponentsLocked()
@@ -670,7 +713,9 @@ func (m *Manager) Metrics() MetricsSnapshot {
 	for _, r := range m.items {
 		switch r.State {
 		case api.StateActive:
-			busy[r.Unit] = true
+			for _, u := range unitsOf(r) {
+				busy[u] = true
+			}
 			active++
 			age := 0.0
 			if r.StartedAt != nil {
@@ -870,8 +915,13 @@ func (m *Manager) viewLocked(id string) *api.Reservation {
 
 func (m *Manager) unitBusyLocked(name string) bool {
 	for _, r := range m.items {
-		if r.State == api.StateActive && r.Unit == name {
-			return true
+		if r.State != api.StateActive {
+			continue
+		}
+		for _, u := range unitsOf(r) {
+			if u == name {
+				return true
+			}
 		}
 	}
 	return false
@@ -889,12 +939,14 @@ func (m *Manager) heldComponentsLocked() map[string]string {
 		if r.State != api.StateActive {
 			continue
 		}
-		for i := range m.units {
-			if m.units[i].Name != r.Unit {
-				continue
-			}
-			for _, c := range m.units[i].Components {
-				held[c.Name] = r.Unit
+		for _, name := range unitsOf(r) {
+			for i := range m.units {
+				if m.units[i].Name != name {
+					continue
+				}
+				for _, c := range m.units[i].Components {
+					held[c.Name] = name
+				}
 			}
 		}
 	}
@@ -926,8 +978,14 @@ func (m *Manager) anyActiveLocked() bool {
 func (m *Manager) evictUnitLocked(name string) {
 	var doomed []string
 	for _, r := range m.items {
-		if r.State == api.StateQueued && m.want[r.ID] == name {
-			doomed = append(doomed, r.ID)
+		if r.State != api.StateQueued {
+			continue
+		}
+		for _, mb := range m.members[r.ID] {
+			if mb.want == name {
+				doomed = append(doomed, r.ID)
+				break
+			}
 		}
 	}
 	for _, id := range doomed {
@@ -939,24 +997,41 @@ func (m *Manager) evictUnitLocked(name string) {
 	}
 }
 
-// reconcileLocked brings up an environment on every free unit, each fed the
-// earliest compatible waiter. Loops until no free unit has a waiter, so a batch of
-// reservations fills all units and a failed start doesn't strand the rest.
+// reconcileLocked brings up environments for every queued reservation that can
+// start, each fed its best-fitting free units. Loops until nothing more can start,
+// so a batch of reservations fills all units and a failed start doesn't strand the
+// rest. A shaped reservation starts all of its members or none.
 func (m *Manager) reconcileLocked(ctx context.Context) {
 	for {
 		wasIdle := !m.anyActiveLocked()
-		unit, head := m.nextAssignmentLocked()
-		if unit == nil {
+		units, head := m.nextAssignmentLocked()
+		if head == nil {
 			m.refreshProgressLocked()
+			m.persistLocked()
 			return
 		}
 		t0 := m.now()
-		ep, err := m.run.Start(ctx, head.ID, head.Owner, m.keys[head.ID], *unit)
-		if err != nil {
-			log.Printf("reconcile: start environment for %s on %s failed: %v", head.ID, unit.Name, err)
+		eps := make([]*api.Endpoint, 0, len(units))
+		var startErr error
+		failedOn := ""
+		for i, unit := range units {
+			ep, err := m.run.Start(ctx, envID(head.ID, i), head.Owner, m.keys[head.ID], *unit)
+			if err != nil {
+				startErr, failedOn = err, unit.Name
+				for j := 0; j < i; j++ { // all or nothing: tear down the members already up
+					if serr := m.run.Stop(ctx, envID(head.ID, j)); serr != nil {
+						log.Printf("reconcile: stop %s after a failed gang start: %v", envID(head.ID, j), serr)
+					}
+				}
+				break
+			}
+			eps = append(eps, ep)
+		}
+		if startErr != nil {
+			log.Printf("reconcile: start environment for %s on %s failed: %v", head.ID, failedOn, startErr)
 			m.cStartFailures++
-			m.addBusyLocked(unit.Name, head.Priority, OutcomeStartFailed, m.now().Sub(t0))
-			head.Message = "failed to start environment: " + err.Error()
+			m.addBusyLocked(failedOn, head.Priority, OutcomeStartFailed, m.now().Sub(t0))
+			head.Message = "failed to start environment: " + startErr.Error()
 			m.removeLocked(head.ID)
 			continue
 		}
@@ -973,23 +1048,43 @@ func (m *Manager) reconcileLocked(ctx context.Context) {
 			exp := now.Add(m.lease)
 			head.ExpiresAt = &exp
 		}
-		head.Endpoint = ep
-		head.Unit = unit.Name
-		head.UnitType = unit.Type
+		ep0 := eps[0]
+		head.Endpoint = ep0
+		head.Unit = units[0].Name
+		head.UnitType = units[0].Type
+		if len(units) > 1 {
+			head.Units, head.UnitTypes, head.Endpoints = nil, nil, nil
+			for _, ep := range eps {
+				if ep != nil {
+					head.Endpoints = append(head.Endpoints, *ep)
+				} else {
+					head.Endpoints = append(head.Endpoints, api.Endpoint{})
+				}
+			}
+			for _, u := range units {
+				head.Units = append(head.Units, u.Name)
+				head.UnitTypes = append(head.UnitTypes, u.Type)
+			}
+		}
 		m.cActivations++
-		log.Printf("reconcile: id=%s class=%s active unit=%s endpoint=%s:%d (waited %s)",
-			head.ID, head.Priority, unit.Name, ep.Host, ep.Port, now.Sub(head.CreatedAt).Round(time.Second))
+		if len(units) > 1 {
+			log.Printf("reconcile: id=%s class=%s active units=%v endpoint=%s:%d (waited %s)",
+				head.ID, head.Priority, head.Units, ep0.Host, ep0.Port, now.Sub(head.CreatedAt).Round(time.Second))
+		} else {
+			log.Printf("reconcile: id=%s class=%s active unit=%s endpoint=%s:%d (waited %s)",
+				head.ID, head.Priority, head.Unit, ep0.Host, ep0.Port, now.Sub(head.CreatedAt).Round(time.Second))
+		}
 		if wasIdle {
 			m.hookFirstActive(ctx)
 		}
 	}
 }
 
-// nextAssignmentLocked pairs the earliest queued waiter that can run with the
-// best-fitting free unit for it, or (nil, nil). It considers every free unit so a
-// waiter needing a later unit's capabilities still activates while an earlier free
-// unit has no compatible work.
-func (m *Manager) nextAssignmentLocked() (*runner.Unit, *api.Reservation) {
+// nextAssignmentLocked pairs the earliest queued waiter that can start now with its
+// best-fitting free units (one per member), or (nil, nil). It considers every free
+// unit so a waiter needing a later unit's capabilities still activates while an
+// earlier free unit has no compatible work.
+func (m *Manager) nextAssignmentLocked() ([]*runner.Unit, *api.Reservation) {
 	// Cordoned for maintenance: never promote a queued reservation to active. Waiters
 	// keep their positions and activate once uncordoned; active ones drain naturally.
 	if m.cordoned {
@@ -999,28 +1094,41 @@ func (m *Manager) nextAssignmentLocked() (*runner.Unit, *api.Reservation) {
 	activeByClass := map[string]int{}
 	for _, r := range m.items {
 		if r.State == api.StateActive {
-			busy[r.Unit] = true
-			activeByClass[r.UnitType]++
+			for _, u := range unitsOf(r) {
+				busy[u] = true
+			}
 		}
 	}
-	// Per-host concurrency cap: don't activate beyond maxConcurrent environments at
-	// once, even when units are free (len(busy) == the active-reservation count —
-	// one active reservation per unit). Surplus reservations stay queued and start
-	// as active ones release. 0 = unlimited.
+	for i := range m.units {
+		if busy[m.units[i].Name] {
+			activeByClass[m.units[i].Type]++
+		}
+	}
+	// Per-host concurrency cap: don't activate beyond maxConcurrent active UNITS at
+	// once, even when units are free. Surplus reservations stay queued and start as
+	// active ones release. 0 = unlimited.
 	if m.maxConcurrent > 0 && len(busy) >= m.maxConcurrent {
 		return nil, nil
 	}
+	classRoom := map[string]int{}
+	for t, c := range m.classCap {
+		classRoom[t] = c - activeByClass[t]
+	}
 	// Scheduling order is the fairness rule: the FIRST queued waiter in priority-aged
 	// order (virtual arrival = arrival + its class's aging offset; see priority.go)
-	// that has a free, compatible unit in a unit class below its cap wins. With every
-	// reservation in one priority class this is plain admission order. A waiter
-	// blocked only by its unit-class cap keeps its place and is skipped (no
-	// head-of-line blocking across unit classes); since every freed slot goes to the
-	// earliest runnable waiter by a FIXED key, nothing can be starved by a stream of
-	// later arrivals. Active reservations are never touched (no preemption).
+	// that can start now wins. With every reservation in one priority class this is
+	// plain admission order. A waiter blocked only by a unit-class cap, or a shape
+	// waiting for enough units at once, keeps its place and is skipped (no
+	// head-of-line blocking). Active reservations are never touched (no preemption).
 	// Units sharing a component with an active unit are unavailable too: one piece
 	// of hardware is never handed to two reservations at once.
 	held := m.heldComponentsLocked()
+	var free []int
+	for i := range m.units {
+		if !busy[m.units[i].Name] && blockedBy(&m.units[i], held) == "" {
+			free = append(free, i)
+		}
+	}
 	now := m.now()
 	for _, r := range m.queuedOrderLocked() {
 		// A waiter whose lease already lapsed has no client behind it: never start an
@@ -1030,50 +1138,39 @@ func (m *Manager) nextAssignmentLocked() (*runner.Unit, *api.Reservation) {
 		if r.ExpiresAt != nil && now.After(*r.ExpiresAt) {
 			continue
 		}
-		best := -1
-		bestExtra := 0
-		for i := range m.units {
-			if busy[m.units[i].Name] || blockedBy(&m.units[i], held) != "" || !m.unitServesLocked(&m.units[i], r) {
-				continue
-			}
-			if c, ok := m.classCap[m.units[i].Type]; ok && activeByClass[m.units[i].Type] >= c {
-				continue // this unit's class is at its concurrency cap
-			}
-			// Best-fit: the free unit with the fewest capabilities beyond what this
-			// reservation requires, so scarce over-provisioned units stay free for the
-			// work that needs them.
-			if extra := extraCaps(m.units[i].Capabilities, m.caps[r.ID]); best < 0 || extra < bestExtra {
-				best, bestExtra = i, extra
-			}
+		mbs := m.members[r.ID]
+		if m.maxConcurrent > 0 && len(busy)+len(mbs) > m.maxConcurrent {
+			continue
 		}
-		if best >= 0 {
-			return &m.units[best], r
+		// Best-fit: the free units with the fewest capabilities beyond what each
+		// member requires, so scarce over-provisioned units stay free for the work
+		// that needs them; for a shape, inside one colocation group.
+		a := m.assign(mbs, m.within[r.ID], free, classRoom)
+		if a == nil {
+			continue
 		}
+		out := make([]*runner.Unit, len(a.units))
+		for k, i := range a.units {
+			out[k] = &m.units[i]
+		}
+		return out, r
 	}
 	return nil, nil
 }
 
-// unitServesLocked reports whether unit may host queued reservation r: it must
-// match r's type pin (if any) and satisfy r's capability requirement, and name
-// pinning is honored. A pin-only unit is reached only by an explicit target (a
-// name or a type pin) — never by a bare "any unit" or a capability-only request.
+// unitServesLocked reports whether unit could host any member of queued
+// reservation r (see memberServes). Used for queue position, ETA and progress.
 func (m *Manager) unitServesLocked(unit *runner.Unit, r *api.Reservation) bool {
-	if t := m.typ[r.ID]; t != "" && unit.Type != t {
-		return false
+	mbs, ok := m.members[r.ID]
+	if !ok {
+		mbs = []member{{want: m.want[r.ID], typ: m.typ[r.ID], caps: m.caps[r.ID]}}
 	}
-	if need := m.caps[r.ID]; len(need) > 0 && !hasCaps(unit.Capabilities, need) {
-		return false
+	for _, mb := range mbs {
+		if memberServes(unit, mb) {
+			return true
+		}
 	}
-	switch want := m.want[r.ID]; {
-	case want == unit.Name:
-		return true // pinned to this unit by name
-	case want != "":
-		return false // pinned to a different unit
-	case m.typ[r.ID] != "":
-		return true // pinned by type — an explicit target; opts in past pin-only
-	default:
-		return !unit.PinOnly // caps-only or unpinned: never a pin-only unit
-	}
+	return false
 }
 
 func (m *Manager) removeLocked(id string) {
@@ -1086,6 +1183,8 @@ func (m *Manager) removeLocked(id string) {
 	delete(m.want, id)
 	delete(m.typ, id)
 	delete(m.caps, id)
+	delete(m.members, id)
+	delete(m.within, id)
 	delete(m.progress, id)
 	delete(m.lastPos, id)
 	delete(m.capa.reqClass, id)
