@@ -19,6 +19,7 @@ import (
 	"github.com/fughilli/hitl-reserve/api"
 	"github.com/fughilli/hitl-reserve/runner"
 	"github.com/fughilli/hitl-reserve/shared"
+	"github.com/fughilli/hitl-reserve/topology"
 )
 
 // Catalog is the on-disk schema.
@@ -50,6 +51,18 @@ type Catalog struct {
 	// Discovery, if present, configures runtime auto-detection of components (see
 	// package discovery). Parsed here so the whole config lives in one file.
 	Discovery *json.RawMessage `json:"discovery,omitempty"`
+
+	// Domains is the colocation-domain registry (see package topology): name ->
+	// kind/parent/owner. Usually fleet-wide (the same block in every host's
+	// catalog). Names may use {host}, expanded to the daemon's host name.
+	Domains map[string]api.DomainInfo `json:"domains,omitempty"`
+	// DefaultDomains are the domains of every unit that declares none, including
+	// discovered and seeded units (e.g. ["ap:{host}"]).
+	DefaultDomains []string `json:"default_domains,omitempty"`
+	// ScarceCaps overrides the derived scarcity of capabilities: true forces a
+	// capability scarce, false never scarce (default: scarce when held by at most
+	// 3 of the host's units).
+	ScarceCaps map[string]bool `json:"scarce_caps,omitempty"`
 }
 
 // ResourceType is a template a component draws its kind + capabilities from.
@@ -81,6 +94,7 @@ type UnitSpec struct {
 	Capabilities []string            `json:"capabilities,omitempty"` // unit-level extras
 	Env          map[string]string   `json:"env,omitempty"`          // unit-level env (merged last)
 	Shared       []UnitSharedBinding `json:"shared,omitempty"`       // bindings to shared resources
+	Domains      []string            `json:"domains,omitempty"`      // colocation domains (default: DefaultDomains)
 }
 
 // UnitSharedBinding binds a unit to a slice of a shared resource. Config is passed
@@ -115,6 +129,11 @@ type Resolved struct {
 	Registry     *shared.Registry
 	Discovery    *json.RawMessage
 	Provisioning *api.ProvisioningNetwork
+	// Domains, DefaultDomains and ScarceCaps are passed through unexpanded ({host}
+	// intact); engine.WithDomains expands them for the daemon's host.
+	Domains        map[string]api.DomainInfo
+	DefaultDomains []string
+	ScarceCaps     map[string]bool
 }
 
 // Load reads and parses a catalog JSON file.
@@ -144,6 +163,16 @@ func Parse(data []byte) (*Catalog, error) {
 // resources (unioning the resulting capabilities), and auto-assigns sshd ports.
 func (c *Catalog) Resolve(factories map[string]BrokerFactory) (*Resolved, error) {
 	reg := shared.NewRegistry()
+
+	// The domain registry is checked unexpanded: {host} is the same token in every
+	// name, parent and unit reference, so validity doesn't depend on the host.
+	tree := topology.Tree(c.Domains)
+	if err := tree.Validate(); err != nil {
+		return nil, err
+	}
+	if err := tree.Check(c.DefaultDomains); err != nil {
+		return nil, fmt.Errorf("default_domains: %w", err)
+	}
 
 	// Instantiate shared resources.
 	sharedByName := map[string]shared.Broker{}
@@ -216,7 +245,10 @@ func (c *Catalog) Resolve(factories map[string]BrokerFactory) (*Resolved, error)
 			return nil, fmt.Errorf("unit %q: at least one component is required", us.Name)
 		}
 
-		u := runner.Unit{Name: us.Name, Type: us.Type, PinOnly: us.PinOnly, Env: us.Env}
+		if err := tree.Check(us.Domains); err != nil {
+			return nil, fmt.Errorf("unit %q: %w", us.Name, err)
+		}
+		u := runner.Unit{Name: us.Name, Type: us.Type, PinOnly: us.PinOnly, Env: us.Env, Domains: us.Domains}
 		capSet := map[string]bool{}
 		networkCount := 0
 		for _, cn := range us.Components {
@@ -275,6 +307,7 @@ func (c *Catalog) Resolve(factories map[string]BrokerFactory) (*Resolved, error)
 		Host: host, Workspace: c.Workspace, LeaseSeconds: lease,
 		Units: units, Registry: reg, Discovery: c.Discovery,
 		Provisioning: c.Provisioning,
+		Domains:      c.Domains, DefaultDomains: c.DefaultDomains, ScarceCaps: c.ScarceCaps,
 	}, nil
 }
 

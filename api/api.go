@@ -28,6 +28,7 @@
 package api
 
 import (
+	"encoding/json"
 	"strings"
 	"time"
 )
@@ -231,6 +232,31 @@ type UnitStatus struct {
 	// BlockedBy names the active unit holding a component this unit shares (so this
 	// unit can't start until it releases); empty when the unit is free or active.
 	BlockedBy string `json:"blocked_by,omitempty"`
+	// Domains are the colocation domains the unit belongs to, its declared ones plus
+	// every ancestor (see Status.Domains), sorted. Omitted by a daemon without a
+	// domain registry.
+	Domains []string `json:"domains,omitempty"`
+}
+
+// DomainInfo describes one colocation domain: a named set of units that share a
+// physical environment (a rig's access point, a conducted RF matrix, a rack). A
+// multi-unit reservation can require all of its units to share one domain of a
+// kind (see docs/design/colocated-scheduling.md).
+type DomainInfo struct {
+	// Kind is the domain's class, matched by a colocation constraint: e.g. "rf"
+	// (one radio environment), "rf-conducted", "rack", "site".
+	Kind string `json:"kind"`
+	// Parent is the enclosing domain ("" for a root). A unit in a domain is also in
+	// every ancestor.
+	Parent string `json:"parent,omitempty"`
+	// Owner is the host that plans multi-unit reservations spanning this domain when
+	// its units live on several hosts ("" = the lexically first member host).
+	Owner string `json:"owner,omitempty"`
+	// Comment is a free-form note.
+	Comment string `json:"comment,omitempty"`
+	// Paths is free-form metadata a holder may read (attenuation ranges, antenna
+	// wiring). The scheduler never interprets it.
+	Paths json.RawMessage `json:"paths,omitempty"`
 }
 
 // SharedResourceInfo advertises a host-level shared resource (an instrument
@@ -283,6 +309,13 @@ type Status struct {
 	// Draining is true while cordoned with active reservations still running (i.e.
 	// cordoned but not yet fully drained). Once drained it is false.
 	Draining bool `json:"draining,omitempty"`
+	// Domains is the colocation-domain registry this host knows (name -> info),
+	// fleet-wide, so a client can tell which units on which hosts share a domain.
+	Domains map[string]DomainInfo `json:"domains,omitempty"`
+	// ScarceCaps are the capabilities this host treats as scarce: held by few
+	// units (default at most 3), or forced by the catalog. A scheduler keeps
+	// scarce units free for work that needs them.
+	ScarceCaps []string `json:"scarce_caps,omitempty"`
 }
 
 // Maintenance is the cordon/drain state returned by the maintenance endpoints.

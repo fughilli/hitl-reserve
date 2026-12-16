@@ -184,6 +184,7 @@ func main() {
 	provSSID := flag.String("provisioning-ssid", "", "advertise this onboarding-network SSID in /status (overrides the catalog); e.g. a per-host provisioning AP")
 	provPSK := flag.String("provisioning-psk", "", "onboarding-network passphrase advertised alongside --provisioning-ssid")
 	identityMode := flag.String("identity", "", "how to attribute reservations to a person: \"tailscale\" verifies the caller's email via `tailscale whois` (the bench is reachable only over the tailnet, so this is free and unspoofable); \"\" (default) trusts the client-supplied owner_email as-is. The actor (human/agent) is always client-asserted.")
+	defaultDomains := flag.String("default-domains", "", "comma-separated colocation domains for units that declare none (overrides the catalog's default_domains; {host} expands to the host name), e.g. ap:{host}")
 	var mounts stringList
 	flag.Var(&mounts, "mount", "extra bind mount for every reservation environment, 'host[:container][:opts]' (repeatable). A host path that doesn't exist at start is skipped, so an optional host resource (e.g. a dbus socket) never breaks a rig that lacks it.")
 	flag.Parse()
@@ -290,7 +291,15 @@ func main() {
 		engine.WithPriorityAging(aging.m),
 		engine.WithDefaultHold(*defaultHold),
 		engine.WithCapsClassAliases(capsAliases.m),
+		engine.WithDomains(res.Domains, domainDefaults(*defaultDomains, res.DefaultDomains)),
+		engine.WithScarceCaps(res.ScarceCaps, 0),
 	)
+	if st := mgr.Status(); len(st.Domains) > 0 || len(st.ScarceCaps) > 0 {
+		for _, u := range st.Units {
+			log.Printf("domains: unit=%s %v", u.Name, u.Domains)
+		}
+		log.Printf("scarce caps: %v", st.ScarceCaps)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -801,4 +810,19 @@ func isForm(r *http.Request) bool {
 		ct = ct[:i]
 	}
 	return strings.TrimSpace(ct) == "application/x-www-form-urlencoded"
+}
+
+// domainDefaults is the --default-domains flag (comma-separated) when set, else
+// the catalog's default_domains.
+func domainDefaults(flagVal string, catalogDefaults []string) []string {
+	if strings.TrimSpace(flagVal) == "" {
+		return catalogDefaults
+	}
+	var out []string
+	for _, d := range strings.Split(flagVal, ",") {
+		if d = strings.TrimSpace(d); d != "" {
+			out = append(out, d)
+		}
+	}
+	return out
 }

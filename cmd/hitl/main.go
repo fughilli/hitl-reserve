@@ -277,6 +277,12 @@ func cmdStatus(args []string) error {
 			if len(u.Capabilities) > 0 {
 				fmt.Printf("      caps: %s\n", strings.Join(u.Capabilities, ", "))
 			}
+			if len(u.Domains) > 0 {
+				fmt.Printf("      domains: %s\n", strings.Join(u.Domains, ", "))
+			}
+		}
+		if len(st.ScarceCaps) > 0 {
+			fmt.Printf("  [scarce caps] %s\n", strings.Join(st.ScarceCaps, ", "))
 		}
 		for _, s := range st.Shared {
 			fmt.Printf("  [shared] %s kind=%s present=%v\n", s.Name, s.Kind, s.Present)

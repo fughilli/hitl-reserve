@@ -20,6 +20,7 @@ import (
 
 	"github.com/fughilli/hitl-reserve/api"
 	"github.com/fughilli/hitl-reserve/runner"
+	"github.com/fughilli/hitl-reserve/topology"
 )
 
 // maintenanceMarker is the file, under the manager's state dir, whose presence
@@ -99,6 +100,13 @@ type Manager struct {
 	holdEst     map[string]time.Duration
 	progress    map[string]time.Time
 	lastPos     map[string]int
+
+	// Colocation domains (see domains.go): the expanded registry, the defaults for
+	// units declaring none, and the scarcity rule.
+	domains         topology.Tree
+	defaultDomains  []string
+	scarceOverrides map[string]bool
+	scarceMax       int
 
 	// Capacity accounting (see capacity.go).
 	capsAlias map[string]string
@@ -195,8 +203,13 @@ func New(host string, lease time.Duration, run runner.Runner, opts ...Option) *M
 	for k, v := range DefaultCapsClassAliases {
 		m.capsAlias[k] = v
 	}
+	m.scarceMax = DefaultScarceMaxUnits
 	for _, o := range opts {
 		o(m)
+	}
+	m.expandDomains()
+	for i := range m.units {
+		m.normalizeUnit(&m.units[i])
 	}
 	// Persisted cordon: if the marker survives from a previous run, start cordoned so
 	// a maintenance window holds across the restart it was taken for.
@@ -475,6 +488,10 @@ func (m *Manager) SyncUnits(ctx context.Context, units []runner.Unit) (added, re
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	units = append([]runner.Unit(nil), units...)
+	for i := range units {
+		m.normalizeUnit(&units[i])
+	}
 	byName := map[string]runner.Unit{}
 	for _, u := range units {
 		byName[u.Name] = u
@@ -533,6 +550,8 @@ func (m *Manager) Status() api.Status {
 		Cordoned:      m.cordoned,
 		Draining:      m.cordoned && m.anyActiveLocked(),
 		MaxConcurrent: m.maxConcurrent,
+		Domains:       m.domainsCopy(),
+		ScarceCaps:    m.scarceCapsLocked(),
 	}
 	s.QueueByClass = map[string]int{}
 	s.PriorityAgingSeconds = map[string]int{}
@@ -567,6 +586,7 @@ func (m *Manager) Status() api.Status {
 			PinOnly:      u.PinOnly,
 			Capabilities: u.Capabilities,
 			Active:       holders[u.Name],
+			Domains:      m.domains.Closure(u.Domains),
 		}
 		if us.Active == nil {
 			us.BlockedBy = blockedBy(u, held)
@@ -1097,7 +1117,8 @@ func sameSpec(a, b runner.Unit) bool {
 		a.SSHPort == b.SSHPort &&
 		reflect.DeepEqual(a.Capabilities, b.Capabilities) &&
 		reflect.DeepEqual(a.Components, b.Components) &&
-		reflect.DeepEqual(a.Env, b.Env)
+		reflect.DeepEqual(a.Env, b.Env) &&
+		reflect.DeepEqual(a.Domains, b.Domains)
 }
 
 // extraCaps counts the capabilities a unit has beyond those required.
