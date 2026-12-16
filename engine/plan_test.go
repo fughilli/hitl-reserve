@@ -292,3 +292,10 @@ func TestScheduleFrame(t *testing.T) {
 		t.Fatalf("row 2 should be free: %v", rows[2])
 	}
 }
+
+func TestStatusAdvertisesQuote(t *testing.T) {
+	m := New("h", time.Minute, newFakeRunner(), WithUnits(three()), WithPlanner(PlannerConfig{Mode: PlannerShadow}))
+	if f := m.Status().Features; len(f) != 2 || f[1] != "quote" {
+		t.Fatalf("features = %v", f)
+	}
+}

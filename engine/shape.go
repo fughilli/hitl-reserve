@@ -358,5 +358,8 @@ func describeShape(mbs []member, within string) string {
 
 // featuresLocked is Status.Features: what request features this daemon serves.
 func (m *Manager) featuresLocked() []string {
+	if m.planCfg.Mode != PlannerOff {
+		return []string{"shape", "quote"}
+	}
 	return []string{"shape"}
 }
