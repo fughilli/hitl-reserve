@@ -204,7 +204,9 @@ func (m *Manager) capOnHoldEndLocked(r *api.Reservation, outcome string) {
 	if d < 0 {
 		d = 0
 	}
-	m.addBusyLocked(r.Unit, r.Priority, outcome, d)
+	for _, u := range unitsOf(r) {
+		m.addBusyLocked(u, r.Priority, outcome, d)
+	}
 	k := holdKey{r.Priority, m.capa.reqClass[r.ID], ownerKind(r)}
 	h := m.capa.hold[k]
 	if h == nil {

@@ -260,7 +260,9 @@ func (m *Manager) etaLocked(cands map[int]bool, ahead []*api.Reservation) (time.
 	holder := map[string]*api.Reservation{}
 	for _, r := range m.items {
 		if r.State == api.StateActive {
-			holder[r.Unit] = r
+			for _, u := range unitsOf(r) {
+				holder[u] = r
+			}
 		}
 	}
 	var slots []slot
@@ -403,7 +405,9 @@ func (m *Manager) QueueSummary() api.QueueSummary {
 	busy := map[string]bool{}
 	for _, r := range m.items {
 		if r.State == api.StateActive {
-			busy[r.Unit] = true
+			for _, u := range unitsOf(r) {
+				busy[u] = true
+			}
 		}
 	}
 	var types []string

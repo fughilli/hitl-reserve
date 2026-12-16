@@ -117,7 +117,7 @@ var reservationTmpl = template.Must(template.New("reservation").Funcs(tmplFuncs)
  <tr><th>queue position</th><td>{{.Position}}{{if .R.Priority}} <span class="muted">(class {{.R.Priority}})</span>{{end}}</td></tr>
  <tr><th>ETA</th><td>{{if .ETA}}~{{.ETA}}{{else if .R.Blocked}}blocked: {{.R.Blocked}}{{else}}<span class="muted">—</span>{{end}}</td></tr>
 {{else}}
- <tr><th>unit</th><td>{{.R.Unit}}{{if .R.UnitType}} <span class="muted">({{.R.UnitType}})</span>{{end}}</td></tr>
+ <tr><th>unit</th><td>{{if .R.Units}}{{range $i, $u := .R.Units}}{{if $i}}, {{end}}{{$u}}{{end}} <span class="muted">({{len .R.Units}} units, granted together)</span>{{else}}{{.R.Unit}}{{if .R.UnitType}} <span class="muted">({{.R.UnitType}})</span>{{end}}{{end}}</td></tr>
  <tr><th>uptime</th><td>{{if .Uptime}}{{.Uptime}}{{else}}<span class="muted">—</span>{{end}}</td></tr>
 {{end}}
 {{if .R.Endpoint}}

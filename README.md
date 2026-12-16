@@ -296,6 +296,18 @@ The catalog is declarative JSON. The four hardware scenarios in one file:
   `"scarce_caps": {"cap": true|false}`). Recorded and reported only for now; the
   multi-unit scheduler that uses them is described in
   [`docs/design/colocated-scheduling.md`](docs/design/colocated-scheduling.md).
+- **Shaped reservations** ask for several units at once: `"shape": {"members":
+  [{"unit_type": "esp32c6", "count": 3}], "colocation": {"within": "rf"}}`. The
+  daemon grants every member together or none (a failed start tears down the
+  members already up), each in its own environment; the active reservation lists
+  `units`/`endpoints`/`unit_types` in member order (`unit`/`endpoint` = member 0).
+  `within` is a domain kind (all units share one domain of it) or a domain name;
+  without a registry the host is one colocation scope. A shape that could never be
+  granted on the host is rejected with 400. One release ends all members.
+- **Queue persistence:** with `--state-dir`, the queue is written through to
+  `queue.json` on every change; after a restart queued reservations come back with
+  their ids and order (their lease restarts at one full lease), while reservations
+  that were active are dropped (their environments are torn down on start).
 - **`provisioning_network`** advertises an onboarding network (SSID/PSK) in
   `/status` so a holder can provision a DUT onto it with no out-of-band creds; a
   per-host SSID can be supplied at runtime via `--provisioning-ssid/-psk`.

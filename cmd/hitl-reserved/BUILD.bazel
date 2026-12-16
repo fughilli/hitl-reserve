@@ -35,6 +35,7 @@ go_test(
         "domains_flag_test.go",
         "maintenance_test.go",
         "queue_test.go",
+        "shape_routes_test.go",
         "status_page_test.go",
         "wifi_routes_test.go",
     ],

@@ -477,6 +477,15 @@ func routes(ctx context.Context, mgr *engine.Manager, reg *shared.Registry, work
 			writeErr(w, http.StatusBadRequest, fmt.Sprintf("unknown unit %q; host has %v", req.Unit, mgr.Units()))
 			return
 		}
+		if req.Shape != nil {
+			// A shape that could never be granted here (malformed, an unknown pin, more
+			// units than any colocation group holds) is a client error, not a waiter
+			// that would sit in the queue forever.
+			if err := mgr.Feasible(req); err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
 		// Attribute the reservation to a person: verify the caller's identity from the
 		// transport when possible, else trust the asserted owner_email. Sets
 		// OwnerEmail/Actor/IdentitySource on req before it reaches the engine.
