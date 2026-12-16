@@ -127,9 +127,9 @@ single-unit request (n = 1, its existing `unit`/`unit_type`/`require_caps`):
   (the default) means no constraint. Mesh tests send `{"within": "rf"}`.
 - **Granted atomically**: the reservation becomes active only when every member's
   environment is up. If one start fails, the others are torn down and the request
-  goes back to the queue at its old position (a start failure that repeats on the
-  same unit cordons that unit, as today it drops the request). No partial holds
-  ever exist.
+  is released with the error, exactly as a failed single-unit start is today (a
+  re-queue could trap a request in a start/fail loop on a broken unit; the client
+  re-reserves). No partial holds ever exist.
 - The active reservation reports `units: [...]` and `endpoints: [...]` in member
   order; the existing single `unit`/`endpoint` fields carry member 0 for old
   clients. Each member runs in its own environment, as today (same isolation,
