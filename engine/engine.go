@@ -591,6 +591,7 @@ func (m *Manager) Status() api.Status {
 		MaxConcurrent: m.maxConcurrent,
 		Domains:       m.domainsCopy(),
 		ScarceCaps:    m.scarceCapsLocked(),
+		Features:      m.featuresLocked(),
 	}
 	s.QueueByClass = map[string]int{}
 	s.PriorityAgingSeconds = map[string]int{}

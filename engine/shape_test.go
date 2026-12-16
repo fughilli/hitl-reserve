@@ -305,3 +305,10 @@ func TestCorruptQueueFileStartsEmpty(t *testing.T) {
 		t.Fatal("corrupt file should be ignored")
 	}
 }
+
+func TestStatusAdvertisesShapes(t *testing.T) {
+	m := New("h", time.Minute, newFakeRunner(), WithUnits([]runner.Unit{c6("x")}))
+	if f := m.Status().Features; !reflect.DeepEqual(f, []string{"shape"}) {
+		t.Fatalf("features = %v", f)
+	}
+}

@@ -378,6 +378,11 @@ type Status struct {
 	// units (default at most 3), or forced by the catalog. A scheduler keeps
 	// scarce units free for work that needs them.
 	ScarceCaps []string `json:"scarce_caps,omitempty"`
+	// Features lists the request features this daemon understands, so a client can
+	// tell before reserving (an older daemon ignores unknown request fields and would
+	// grant a plain reservation): "shape" (shaped multi-unit requests), "quote"
+	// (POST /quote and GET /schedule, planner not off).
+	Features []string `json:"features,omitempty"`
 }
 
 // Maintenance is the cordon/drain state returned by the maintenance endpoints.

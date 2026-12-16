@@ -354,3 +354,8 @@ func describeShape(mbs []member, within string) string {
 	}
 	return out
 }
+
+// featuresLocked is Status.Features: what request features this daemon serves.
+func (m *Manager) featuresLocked() []string {
+	return []string{"shape"}
+}
