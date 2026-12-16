@@ -116,6 +116,17 @@ type Manager struct {
 	// lastPersisted is the last queue body written (see persist.go).
 	lastPersisted []byte
 
+	// Planner (see plan.go): mode/tuning, per-key hold history, and each
+	// reservation's estimate_key / expected_seconds.
+	planCfg  PlannerConfig
+	est      estimator
+	estKey   map[string]string
+	expected map[string]int
+	// firstPlanned: each queued reservation's first planned start; slip: how far
+	// grants land from it (plan_export.go).
+	firstPlanned map[string]time.Time
+	slip         SlipStats
+
 	// Capacity accounting (see capacity.go).
 	capsAlias map[string]string
 	capa      capacity
@@ -201,8 +212,11 @@ func New(host string, lease time.Duration, run runner.Runner, opts ...Option) *M
 		keys: map[string]string{}, want: map[string]string{},
 		typ: map[string]string{}, caps: map[string][]string{},
 		members: map[string][]member{}, within: map[string]string{},
-		drained: make(chan struct{}),
-		now:     time.Now, aging: map[string]time.Duration{}, defaultHold: DefaultHold,
+		est: newEstimator(), estKey: map[string]string{}, expected: map[string]int{},
+		firstPlanned: map[string]time.Time{},
+		planCfg:      PlannerConfig{Mode: PlannerOff},
+		drained:      make(chan struct{}),
+		now:          time.Now, aging: map[string]time.Duration{}, defaultHold: DefaultHold,
 		holdEst: map[string]time.Duration{}, progress: map[string]time.Time{},
 		lastPos: map[string]int{}, capsAlias: map[string]string{}, capa: newCapacity(),
 	}
@@ -320,6 +334,12 @@ func (m *Manager) Reserve(ctx context.Context, req api.ReserveRequest) *api.Rese
 	}
 	m.keys[r.ID] = req.SSHPublicKey
 	m.members[r.ID] = mbs
+	if req.EstimateKey != "" {
+		m.estKey[r.ID] = req.EstimateKey
+	}
+	if req.Shape != nil && req.Shape.ExpectedSeconds > 0 {
+		m.expected[r.ID] = req.Shape.ExpectedSeconds
+	}
 	if within != "" {
 		m.within[r.ID] = within
 	}
@@ -456,6 +476,7 @@ func (m *Manager) Release(ctx context.Context, id, reason string) error {
 		}
 		if r.StartedAt != nil && reason != reasonLeaseExpired {
 			m.recordHoldLocked(r.UnitType, m.now().Sub(*r.StartedAt))
+			m.recordEstimateLocked(r, m.now().Sub(*r.StartedAt))
 		}
 		outcome := OutcomeReleased
 		switch reason {
@@ -700,6 +721,10 @@ type MetricsSnapshot struct {
 	Releases      uint64
 	LeaseExpiries uint64
 	StartFailures uint64
+
+	// Planner (plan.go): mode and plan slip.
+	PlannerMode string
+	Slip        SlipStats
 }
 
 // Metrics returns a MetricsSnapshot for /metrics.
@@ -747,6 +772,8 @@ func (m *Manager) Metrics() MetricsSnapshot {
 		Releases:      m.cReleases,
 		LeaseExpiries: m.cLeaseExpiries,
 		StartFailures: m.cStartFailures,
+		PlannerMode:   m.planCfg.Mode,
+		Slip:          m.slip,
 		Active:        actives,
 		Classes:       m.classMetricsLocked(),
 		Capacity:      m.capacitySnapshotLocked(),
@@ -1008,6 +1035,7 @@ func (m *Manager) reconcileLocked(ctx context.Context) {
 		if head == nil {
 			m.refreshProgressLocked()
 			m.persistLocked()
+			m.notePlanLocked()
 			return
 		}
 		t0 := m.now()
@@ -1039,6 +1067,7 @@ func (m *Manager) reconcileLocked(ctx context.Context) {
 		m.observeWaitLocked(head, ResultActivated, now.Sub(head.CreatedAt))
 		head.State = api.StateActive
 		head.StartedAt = &now
+		m.noteStartLocked(head.ID, now)
 		// Keep the heartbeat-driven expiry: activation is not a sign of life. Granting
 		// a fresh lease here let a waiter whose client died while queued (a cancelled
 		// CI job) hold the unit for one more full lease with nobody on it — on the
@@ -1089,6 +1118,18 @@ func (m *Manager) nextAssignmentLocked() ([]*runner.Unit, *api.Reservation) {
 	// keep their positions and activate once uncordoned; active ones drain naturally.
 	if m.cordoned {
 		return nil, nil
+	}
+	// --planner=on: place by the plan (plan.go); off/shadow: greedy, below.
+	if m.planCfg.Mode == PlannerOn {
+		idx, r := m.nextPlannedLocked()
+		if r == nil {
+			return nil, nil
+		}
+		out := make([]*runner.Unit, len(idx))
+		for k, i := range idx {
+			out[k] = &m.units[i]
+		}
+		return out, r
 	}
 	busy := map[string]bool{}
 	activeByClass := map[string]int{}
@@ -1185,6 +1226,9 @@ func (m *Manager) removeLocked(id string) {
 	delete(m.caps, id)
 	delete(m.members, id)
 	delete(m.within, id)
+	delete(m.estKey, id)
+	delete(m.expected, id)
+	delete(m.firstPlanned, id)
 	delete(m.progress, id)
 	delete(m.lastPos, id)
 	delete(m.capa.reqClass, id)

@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/fughilli/hitl-reserve/api"
+	"github.com/fughilli/hitl-reserve/engine"
 )
 
 func tinyFleet() Fleet {
@@ -55,5 +56,20 @@ func TestRequestShapes(t *testing.T) {
 	r = Request(Job{N: 2, Pins: []string{"p", "q"}, Coloc: "rig"})
 	if r.Shape.Members[0].Unit != "p" || r.Shape.Members[1].Unit != "q" {
 		t.Fatalf("pinned gang = %+v", r.Shape)
+	}
+}
+
+func TestReplayPlannerOnStartsEveryJob(t *testing.T) {
+	tr := Trace{T0: 0, Jobs: []Job{
+		{ID: "s0", Owner: "x", Prio: "pr-ci", Arrival: 0, N: 1, Type: "esp32c6", Work: 600},
+		{ID: "g", Owner: "mesh", Prio: "pr-ci", Arrival: 1, N: 3, Type: "esp32c6", Coloc: "rig", Work: 300},
+		{ID: "s1", Owner: "x", Prio: "pr-ci", Arrival: 2, N: 1, Type: "esp32c6", Work: 6000},
+	}}
+	met, err := ReplayWith(tr, tinyFleet(), Options{Planner: engine.PlannerConfig{Mode: engine.PlannerOn}, Tick: 15})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if met.Unstarted != 0 || met.Policy != "go-engine/on" {
+		t.Fatalf("%+v", met)
 	}
 }

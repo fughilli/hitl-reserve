@@ -159,8 +159,9 @@ func (m *Manager) anyDomainOfKind(kind string) bool {
 
 // assignment is a member -> unit index mapping and its best-fit score.
 type assignment struct {
-	units []int // per member
-	score int   // total capabilities beyond what each member requires
+	units  []int // per member
+	score  int   // total capabilities beyond what each member requires
+	scarce int   // units holding a scarce capability the request doesn't need (plan.go)
 }
 
 // assign finds the best assignment of members onto distinct units drawn from one
@@ -357,5 +358,8 @@ func describeShape(mbs []member, within string) string {
 
 // featuresLocked is Status.Features: what request features this daemon serves.
 func (m *Manager) featuresLocked() []string {
+	if m.planCfg.Mode != PlannerOff {
+		return []string{"shape", "quote"}
+	}
 	return []string{"shape"}
 }

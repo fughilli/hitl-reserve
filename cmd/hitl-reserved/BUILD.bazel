@@ -4,6 +4,7 @@ go_library(
     name = "hitl-reserved_lib",
     srcs = [
         "main.go",
+        "schedule_log.go",
         "status_page.go",
         "wifi_routes.go",
     ],
@@ -35,6 +36,7 @@ go_test(
         "domains_flag_test.go",
         "maintenance_test.go",
         "queue_test.go",
+        "schedule_routes_test.go",
         "shape_routes_test.go",
         "status_page_test.go",
         "wifi_routes_test.go",

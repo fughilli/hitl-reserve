@@ -304,6 +304,17 @@ The catalog is declarative JSON. The four hardware scenarios in one file:
   `within` is a domain kind (all units share one domain of it) or a domain name;
   without a registry the host is one colocation scope. A shape that could never be
   granted on the host is rejected with 400. One release ends all members.
+- **Planner** (`--planner=off|shadow|on`, default off): plans every unit's time
+  line (running holds until their expected end, then each queued request in the
+  earliest slot its shape fits) with conservative backfill, scarce-first and
+  `--planner-reserve-after` (a request's slot binds once it has waited that long).
+  `shadow` only exports the plan; `on` places by it (never preempts). Estimates are
+  the p75 of the last 20 holds per `estimate_key`, then owner+shape, then shape.
+  `GET /schedule` returns the plan (`?format=frame` = the Gantt panel's wide
+  frame); `POST /quote` (a reserve body) returns when it would start without
+  queuing it; `--schedule-log PATH` appends the plan as JSON lines for a log
+  shipper. Both 404 with the planner off. Metrics: `hitl_planner_mode`,
+  `hitl_plan_slip_seconds_{sum,count}`, `hitl_plan_early_starts_total`.
 - **Queue persistence:** with `--state-dir`, the queue is written through to
   `queue.json` on every change; after a restart queued reservations come back with
   their ids and order (their lease restarts at one full lease), while reservations

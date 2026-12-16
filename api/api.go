@@ -437,3 +437,62 @@ type QueueSummary struct {
 type Error struct {
 	Error string `json:"error"`
 }
+
+// --- planner exports (GET /schedule, POST /quote) ------------------------------
+
+// ScheduleSlot is one reservation in the plan: running (holding its units now) or
+// queued with a planned slot. Units lists the units in member order (empty when the
+// planner found no slot, e.g. a lapsed waiter).
+type ScheduleSlot struct {
+	ID          string    `json:"id"`
+	Owner       string    `json:"owner"`
+	Priority    string    `json:"priority,omitempty"`
+	Shape       string    `json:"shape"`
+	EstimateKey string    `json:"estimate_key,omitempty"`
+	Units       []string  `json:"units,omitempty"`
+	Start       time.Time `json:"start"`
+	End         time.Time `json:"end"`
+	// EstimateSeconds is the hold the plan assumes (p75 of the key's recent holds,
+	// else the client's expected_seconds, else the unit type's mean hold).
+	EstimateSeconds float64 `json:"estimate_seconds"`
+	Running         bool    `json:"running"`
+	// Binding: the slot is reserved (others plan around it). A queued request's slot
+	// becomes binding once it has waited reserve_after; younger ones' slots are ETAs.
+	Binding bool `json:"binding"`
+	// Backfilled: starts before a request ahead of it in queue order, in a hole that
+	// delays nobody's binding slot.
+	Backfilled bool `json:"backfilled"`
+	// WaitedSeconds is how long a queued request has waited so far.
+	WaitedSeconds float64 `json:"waited_seconds,omitempty"`
+}
+
+// ScheduleUnit is one unit row of the schedule, with its colocation domains.
+type ScheduleUnit struct {
+	Name    string   `json:"name"`
+	Type    string   `json:"type,omitempty"`
+	Domains []string `json:"domains,omitempty"`
+}
+
+// Schedule is GET /schedule: the planner's current plan for this host. Slots are
+// running reservations first, then queued ones in planning order.
+type Schedule struct {
+	Host         string         `json:"host"`
+	Mode         string         `json:"mode"`
+	GeneratedAt  time.Time      `json:"generated_at"`
+	ReserveAfter float64        `json:"reserve_after_seconds"`
+	Units        []ScheduleUnit `json:"units"`
+	Slots        []ScheduleSlot `json:"slots"`
+}
+
+// Quote is POST /quote: when the planner would start a request (a ReserveRequest
+// body) if it were queued now, without queuing it. Feasible=false (with Reason) means
+// this host could never satisfy it.
+type Quote struct {
+	Host            string     `json:"host"`
+	Feasible        bool       `json:"feasible"`
+	Reason          string     `json:"reason,omitempty"`
+	Start           *time.Time `json:"start,omitempty"`
+	StartSeconds    *float64   `json:"start_seconds,omitempty"`
+	Units           []string   `json:"units,omitempty"`
+	EstimateSeconds float64    `json:"estimate_seconds,omitempty"`
+}
