@@ -158,6 +158,7 @@ func (p *PodmanRunner) Start(ctx context.Context, id, owner, sshKey string, unit
 	// env (unit keys win). Collect USB ttys for raw-USB isolation across the unit.
 	env := map[string]string{}
 	var ttys, deviceArgs []string
+	var devs []resolvedDevice
 	var addresses []string
 	names := make([]string, 0, len(unit.Components))
 	for _, c := range unit.Components {
@@ -180,8 +181,8 @@ func (p *PodmanRunner) Start(ctx context.Context, id, owner, sshKey string, unit
 			if tty := ttyOf(d); tty != "" {
 				ttys = append(ttys, tty)
 			}
-			if arg, ok := deviceMapping(d); ok {
-				deviceArgs = append(deviceArgs, "--device", arg)
+			if rd, ok := resolveDevice(d); ok {
+				devs = append(devs, rd)
 			} else {
 				log.Printf("podman: device %q not present, skipping", d)
 			}
@@ -194,6 +195,13 @@ func (p *PodmanRunner) Start(ctx context.Context, id, owner, sshKey string, unit
 	for k, v := range unit.Env {
 		env[k] = v
 	}
+	// Serial ttys keep their host kernel name (see ttyname.go); env that named the
+	// catalog path follows the rename.
+	plan := planDevices(devs)
+	for _, arg := range plan.devices {
+		deviceArgs = append(deviceArgs, "--device", arg)
+	}
+	rewriteEnv(env, plan.renames)
 	for _, k := range sortedKeys(env) {
 		args = append(args, "-e", k+"="+env[k])
 	}
@@ -211,6 +219,13 @@ func (p *PodmanRunner) Start(ctx context.Context, id, owner, sshKey string, unit
 
 	if out, err := p.podman(ctx, args...); err != nil {
 		return nil, fmt.Errorf("start: %w (%s)", err, out)
+	}
+	// The catalog's tty names (and the host by-id symlinks) as symlinks to the host
+	// kernel names. Best-effort: on failure the catalog paths stay plain nodes.
+	if script := linkScript(plan.links); script != "" {
+		if out, err := p.podman(ctx, "exec", "--user", "0", name, "sh", "-c", script); err != nil {
+			log.Printf("podman: %s tty symlinks not made (catalog paths stay plain nodes): %v (%s)", name, err, strings.TrimSpace(out))
+		}
 	}
 	// Don't report ready until sshd actually accepts (host-key gen + exec takes a
 	// couple seconds), so holders don't race it.
@@ -396,25 +411,35 @@ func ttyOf(d string) string {
 // real node, and it tracks a board that re-enumerated to a different ttyACMx since
 // discovery).
 func deviceMapping(d string) (arg string, ok bool) {
+	rd, ok := resolveDevice(d)
+	if !ok {
+		return "", false
+	}
+	if rd.container != "" {
+		return rd.real + ":" + rd.container, true
+	}
+	return rd.real, true
+}
+
+// resolveDevice is deviceMapping's resolution step, keeping the expanded host path
+// (e.g. a by-id symlink) alongside the real node and the container path.
+func resolveDevice(d string) (resolvedDevice, bool) {
 	host, container := d, ""
 	if i := strings.LastIndex(d, ":/"); i >= 0 {
 		host, container = d[:i], d[i+1:]
 	}
-	host, ok = globHostPath(host)
+	host, ok := globHostPath(host)
 	if !ok {
-		return "", false
+		return resolvedDevice{}, false
 	}
 	real := host
 	if r, err := filepath.EvalSymlinks(host); err == nil {
 		real = r
 	}
 	if _, err := os.Stat(real); err != nil {
-		return "", false
+		return resolvedDevice{}, false
 	}
-	if container != "" {
-		return real + ":" + container, true
-	}
-	return real, true
+	return resolvedDevice{host: host, real: real, container: container}, true
 }
 
 // globHostPath expands a host device path that contains a shell glob

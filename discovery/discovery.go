@@ -521,9 +521,13 @@ func boardsFromByID(paths []string, cfg Config) []board {
 			continue
 		}
 		seenTTY[target], seenName[name] = true, true
-		b := board{name: name, typ: typ, serial: serial, devices: []string{path + ":/dev/ttyACM0"}}
+		// HITL_TTY names the board's tty in the environment. It is written as the
+		// catalog path; the podman runner rewrites it to the host kernel name the
+		// tty is exposed under (runner/ttyname.go), with /dev/ttyACM0 a symlink.
+		b := board{name: name, typ: typ, serial: serial, devices: []string{path + ":/dev/ttyACM0"},
+			env: map[string]string{"HITL_TTY": "/dev/ttyACM0"}}
 		if serial != "" {
-			b.env = map[string]string{"HITL_ADAPTER_SERIAL": serial}
+			b.env["HITL_ADAPTER_SERIAL"] = serial
 		}
 		out = append(out, b)
 	}

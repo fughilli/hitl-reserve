@@ -6,6 +6,7 @@ go_library(
         "darwin.go",
         "podman.go",
         "runner.go",
+        "ttyname.go",
         "usbport.go",
     ],
     importpath = "github.com/fughilli/hitl-reserve/runner",
@@ -18,6 +19,7 @@ go_test(
     srcs = [
         "darwin_test.go",
         "podman_test.go",
+        "ttyname_test.go",
     ],
     embed = [":runner"],
 )
