@@ -12,4 +12,5 @@ go_test(
     name = "discovery_test",
     srcs = ["discovery_test.go"],
     embed = [":discovery"],
+    deps = ["//runner"],
 )

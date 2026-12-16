@@ -73,6 +73,9 @@ type Unit struct {
 	// Env are extra environment variables set for the whole unit (merged after each
 	// component's Env; unit-level keys win on conflict).
 	Env map[string]string
+	// Domains are the colocation domains the unit is declared in (package
+	// topology); ancestors are implied. Empty = the host's default domains.
+	Domains []string
 }
 
 // Runner brings a reservation's environment up and tears it down. Implementations

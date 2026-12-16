@@ -32,6 +32,7 @@ go_binary(
 go_test(
     name = "hitl-reserved_test",
     srcs = [
+        "domains_flag_test.go",
         "maintenance_test.go",
         "queue_test.go",
         "status_page_test.go",
@@ -41,6 +42,7 @@ go_test(
     deps = [
         "//api",
         "//engine",
+        "//identity",
         "//runner",
         "//shared",
         "//wifi",

@@ -51,6 +51,7 @@ Extracted from [`fughilli/splanc`](https://github.com/fughilli/splanc)'s
 | [`catalog`](catalog/catalog.go) | Declarative JSON catalog → resolved units + shared registry. Source of truth. |
 | [`runner`](runner/runner.go) | Pluggable execution backend (`Runner`); [`podman`](runner/podman.go) reference impl attaches a unit's components and publishes an sshd port. |
 | [`shared`](shared/shared.go) | Shared-resource broker framework; [`shared/analyzer`](shared/analyzer/analyzer.go) is a full example (logic analyzer). |
+| [`topology`](topology/topology.go) | Colocation-domain registry: domain tree, `{host}` expansion, shared domains, capability scarcity. |
 | [`discovery`](discovery/discovery.go) | Optional live USB auto-discovery of boards. |
 | [`wifi`](wifi/wifi.go) | AP per-station stats (`iw station dump`) scoped to a reservation's stations. |
 | [`pool`](pool/pool.go) | Client-side multi-host selection ($HITL_HOSTS). |
@@ -283,6 +284,18 @@ The catalog is declarative JSON. The four hardware scenarios in one file:
   `303a:1001`); key each entry by the board's USB serial (an ESP32's is its MAC),
   matched case- and separator-insensitively, e.g.
   `"chip_overrides": {"AC:27:6E:7F:18:60": {"type": "esp32c3", "name_prefix": "c3-"}}`.
+- **`domains`** declares colocation: which units share a physical environment (a
+  rig's AP, a conducted RF matrix, a rack), as a tree of named domains with a `kind`
+  and a `parent`, usually the same block in every host's catalog. A unit lists its
+  `domains` (ancestors are implied); units that list none (discovered and seeded
+  ones included) get `default_domains`, overridable per host with
+  `--default-domains`. `{host}` in a name expands to the host, so
+  `"ap:{host}": {"kind": "rf"}` plus `"default_domains": ["ap:{host}"]` gives every
+  rig its own AP domain. `/status` reports the registry and each unit's domains,
+  and `scarce_caps` (capabilities held by at most 3 units; override with
+  `"scarce_caps": {"cap": true|false}`). Recorded and reported only for now; the
+  multi-unit scheduler that uses them is described in
+  [`docs/design/colocated-scheduling.md`](docs/design/colocated-scheduling.md).
 - **`provisioning_network`** advertises an onboarding network (SSID/PSK) in
   `/status` so a holder can provision a DUT onto it with no out-of-band creds; a
   per-host SSID can be supplied at runtime via `--provisioning-ssid/-psk`.
