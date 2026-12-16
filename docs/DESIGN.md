@@ -122,7 +122,17 @@ from a USB-by-id scan.
 reference `PodmanRunner` launches an OCI container with:
 
 - the unit's sshd published on its port, and the holder's key mounted read-only;
-- every component's `--device` nodes mapped in; a network component's `Address`
+- every component's `--device` nodes mapped in. A serial tty keeps its **host
+  kernel name** (`/dev/ttyACM2` stays `/dev/ttyACM2`): the environment sees the
+  host's `/sys`, and pyserial/esptool identify a port by looking its name up
+  there, so a board renamed to `/dev/ttyACM0` would be identified as whatever owns
+  the host's ttyACM0. The catalog's container path and the host by-id path become
+  symlinks to it, and env values naming the catalog path (`HITL_TTY`) are
+  rewritten (`runner/ttyname.go`). A unit whose catalog paths collide with its
+  host names keeps the plain catalog mapping. Tty nodes are fixed at start: a
+  board that re-enumerates under a different number mid-lease is not followed
+  (only the raw-USB tree below is);
+- a network component's `Address`
   injected as env (resolved to an IP host-side via `getent`, since the environment
   may lack mDNS);
 - **per-unit raw-USB isolation** (`RawUSB`): rather than a whole-bus mount (which
