@@ -86,6 +86,9 @@ type Metrics struct {
 	WaitAllP90     float64               `json:"wait_all_p90"`
 	WaitAllMax     float64               `json:"wait_all_max"`
 	Shapes         map[string]ShapeStats `json:"shapes"`
+	// Plan slip (shadow/on): grants with a planned start and their mean slip.
+	SlipGrants uint64  `json:"slip_grants,omitempty"`
+	SlipMeanS  float64 `json:"slip_mean_s,omitempty"`
 }
 
 // ShapeOf is sim.py's shape_of.
@@ -168,8 +171,19 @@ func (q evq) Swap(i, j int) { q[i], q[j] = q[j], q[i] }
 func (q *evq) Push(x any)   { *q = append(*q, x.(event)) }
 func (q *evq) Pop() any     { o := *q; x := o[len(o)-1]; *q = o[:len(o)-1]; return x }
 
+// Options configure a replay.
+type Options struct {
+	Planner engine.PlannerConfig
+	// Tick is the simulated interval of the daemon's periodic Replan (the reaper
+	// ticker, 15 s); 0 = only on events.
+	Tick float64
+}
+
 // Replay runs the trace through one engine over the fleet and returns metrics.
-func Replay(tr Trace, fl Fleet) (Metrics, error) {
+func Replay(tr Trace, fl Fleet) (Metrics, error) { return ReplayWith(tr, fl, Options{}) }
+
+// ReplayWith is Replay with planner options.
+func ReplayWith(tr Trace, fl Fleet, o Options) (Metrics, error) {
 	var units []runner.Unit
 	for _, fu := range fl.Units {
 		units = append(units, runner.Unit{Name: fu.Name, Type: fu.Type, PinOnly: fu.PinOnly, Capabilities: fu.Caps,
@@ -178,7 +192,7 @@ func Replay(tr Trace, fl Fleet) (Metrics, error) {
 	now := tr.T0
 	clock := func() time.Time { return time.Unix(0, int64(now*1e9)).UTC() }
 	m := engine.New("replay", 1e6*time.Hour, nopRunner{}, engine.WithUnits(units),
-		engine.WithDomains(fl.Domains, nil), engine.WithClock(clock))
+		engine.WithDomains(fl.Domains, nil), engine.WithClock(clock), engine.WithPlanner(o.Planner))
 	ctx := context.Background()
 
 	q := &evq{}
@@ -186,6 +200,10 @@ func Replay(tr Trace, fl Fleet) (Metrics, error) {
 	for i, j := range tr.Jobs {
 		seq++
 		heap.Push(q, event{t: j.Arrival, seq: seq, job: i})
+	}
+	if o.Tick > 0 && len(tr.Jobs) > 0 {
+		seq++
+		heap.Push(q, event{t: tr.Jobs[0].Arrival + o.Tick, seq: seq, job: -2})
 	}
 	pending := map[string]int{} // reservation id -> job index (queued)
 	jobOf := map[string]int{}
@@ -226,6 +244,16 @@ func Replay(tr Trace, fl Fleet) (Metrics, error) {
 	for q.Len() > 0 {
 		ev := heap.Pop(q).(event)
 		now = ev.t
+		if ev.job == -2 {
+			// Periodic replan; keep ticking only while there is other work left.
+			m.Replan(ctx)
+			scan()
+			if len(pending) > 0 || q.Len() > 0 {
+				seq++
+				heap.Push(q, event{t: now + o.Tick, seq: seq, job: -2})
+			}
+			continue
+		}
 		if ev.job >= 0 {
 			j := tr.Jobs[ev.job]
 			req := Request(j)
@@ -258,7 +286,12 @@ func Replay(tr Trace, fl Fleet) (Metrics, error) {
 		scan()
 	}
 
-	met := Metrics{Policy: "go-engine", Shapes: map[string]ShapeStats{}}
+	met := Metrics{Policy: "go-engine/" + m.PlannerMode(), Shapes: map[string]ShapeStats{}}
+	sl := m.Metrics().Slip
+	met.SlipGrants = sl.Count
+	if sl.Count > 0 {
+		met.SlipMeanS = sl.Sum / float64(sl.Count)
+	}
 	by := map[string][]float64{}
 	var all []float64
 	for i, j := range tr.Jobs {
@@ -310,6 +343,10 @@ func main() {
 	tracePath := flag.String("trace", "", "trace JSON (tools/schedsim/trace.py)")
 	fleetPath := flag.String("fleet", "", "fleet JSON (tools/schedsim/fleet-*.json)")
 	out := flag.String("json", "", "write metrics JSON here")
+	planner := flag.String("planner", engine.PlannerOff, "planner mode: off | shadow | on")
+	reserveAfter := flag.Duration("reserve-after", engine.DefaultReserveAfter, "planner reserve-after")
+	scarcePenalty := flag.Duration("scarce-penalty", engine.DefaultScarcePenalty, "planner scarce penalty")
+	tick := flag.Duration("tick", 15*time.Second, "simulated periodic replan interval (0 = events only)")
 	flag.Parse()
 	log.SetFlags(0)
 	var tr Trace
@@ -321,7 +358,10 @@ func main() {
 		log.Fatal(err)
 	}
 	log.SetOutput(discardUnlessVerbose())
-	met, err := Replay(tr, fl)
+	met, err := ReplayWith(tr, fl, Options{
+		Planner: engine.PlannerConfig{Mode: *planner, ReserveAfter: *reserveAfter, ScarcePenalty: *scarcePenalty},
+		Tick:    tick.Seconds(),
+	})
 	log.SetOutput(os.Stderr)
 	if err != nil {
 		log.Fatal(err)
@@ -332,8 +372,12 @@ func main() {
 			log.Fatal(err)
 		}
 	}
-	fmt.Printf("jobs=%d unstarted=%d all p50=%.1fm p90=%.1fm max=%.1fm c6 held=%.0f%%\n",
-		met.Jobs, met.Unstarted, met.WaitAllP50/60, met.WaitAllP90/60, met.WaitAllMax/60, met.C6BusyUtil*100)
+	fmt.Printf("%s jobs=%d unstarted=%d all p50=%.1fm p90=%.1fm max=%.1fm c6 held=%.0f%%",
+		met.Policy, met.Jobs, met.Unstarted, met.WaitAllP50/60, met.WaitAllP90/60, met.WaitAllMax/60, met.C6BusyUtil*100)
+	if met.SlipGrants > 0 {
+		fmt.Printf(" slip mean=%.1fm over %d grants", met.SlipMeanS/60, met.SlipGrants)
+	}
+	fmt.Println()
 	var names []string
 	for s := range met.Shapes {
 		names = append(names, s)

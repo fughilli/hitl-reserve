@@ -184,6 +184,11 @@ func main() {
 	provSSID := flag.String("provisioning-ssid", "", "advertise this onboarding-network SSID in /status (overrides the catalog); e.g. a per-host provisioning AP")
 	provPSK := flag.String("provisioning-psk", "", "onboarding-network passphrase advertised alongside --provisioning-ssid")
 	identityMode := flag.String("identity", "", "how to attribute reservations to a person: \"tailscale\" verifies the caller's email via `tailscale whois` (the bench is reachable only over the tailnet, so this is free and unspoofable); \"\" (default) trusts the client-supplied owner_email as-is. The actor (human/agent) is always client-asserted.")
+	plannerMode := flag.String("planner", engine.PlannerOff, `spatiotemporal planner (docs/design/colocated-scheduling.md): "off"; "shadow" computes and exports the plan (GET /schedule, POST /quote, hitl_plan_* metrics) while placement stays greedy; "on" places by the plan`)
+	reserveAfter := flag.Duration("planner-reserve-after", engine.DefaultReserveAfter, "a queued request's planned slot becomes binding (later requests plan around it) once it has waited this long; younger requests' slots are ETAs")
+	scarcePenalty := flag.Duration("planner-scarce-penalty", engine.DefaultScarcePenalty, "how much later a request that does not need a scarce capability will start to leave a scarce unit free for queued work that needs it")
+	scheduleLog := flag.String("schedule-log", "", "append the plan (GET /schedule as one JSON line) to this file every --schedule-log-interval, for a log shipper (e.g. Alloy to Loki); rotated to PATH.1 at 8 MiB. Empty = off.")
+	scheduleLogEvery := flag.Duration("schedule-log-interval", 30*time.Second, "interval for --schedule-log")
 	defaultDomains := flag.String("default-domains", "", "comma-separated colocation domains for units that declare none (overrides the catalog's default_domains; {host} expands to the host name), e.g. ap:{host}")
 	var mounts stringList
 	flag.Var(&mounts, "mount", "extra bind mount for every reservation environment, 'host[:container][:opts]' (repeatable). A host path that doesn't exist at start is skipped, so an optional host resource (e.g. a dbus socket) never breaks a rig that lacks it.")
@@ -293,6 +298,7 @@ func main() {
 		engine.WithCapsClassAliases(capsAliases.m),
 		engine.WithDomains(res.Domains, domainDefaults(*defaultDomains, res.DefaultDomains)),
 		engine.WithScarceCaps(res.ScarceCaps, 0),
+		engine.WithPlanner(engine.PlannerConfig{Mode: *plannerMode, ReserveAfter: *reserveAfter, ScarcePenalty: *scarcePenalty}),
 	)
 	if st := mgr.Status(); len(st.Domains) > 0 || len(st.ScarceCaps) > 0 {
 		for _, u := range st.Units {
@@ -306,6 +312,11 @@ func main() {
 
 	if err := mgr.Recover(ctx); err != nil {
 		log.Printf("startup cleanup: %v", err)
+	}
+	log.Printf("planner: mode=%s reserve-after=%s scarce-penalty=%s", mgr.PlannerMode(), *reserveAfter, *scarcePenalty)
+	if *scheduleLog != "" {
+		go runScheduleLog(ctx, mgr, *scheduleLog, *scheduleLogEvery)
+		log.Printf("planner: schedule log %s every %s", *scheduleLog, *scheduleLogEvery)
 	}
 
 	// Live USB discovery (optional): layer hot-plugged boards on top of the catalog.
@@ -327,6 +338,9 @@ func main() {
 				return
 			case <-t.C:
 				mgr.ReapExpired(ctx)
+				// The plan moves with time (slots turn binding, estimates lapse):
+				// with the planner on, re-place periodically, not only on events.
+				mgr.Replan(ctx)
 			}
 		}
 	}()
@@ -491,6 +505,41 @@ func routes(ctx context.Context, mgr *engine.Manager, reg *shared.Registry, work
 		// OwnerEmail/Actor/IdentitySource on req before it reaches the engine.
 		idResolver.Resolve(r.RemoteAddr, &req)
 		writeJSON(w, http.StatusAccepted, mgr.Reserve(ctx, req))
+	})
+
+	// Planner exports (plan.go). Served in every mode except off; a 404 tells a
+	// client to fall back to free-room routing.
+	mux.HandleFunc("GET /schedule", func(w http.ResponseWriter, r *http.Request) {
+		if mgr.PlannerMode() == engine.PlannerOff {
+			writeErr(w, http.StatusNotFound, "planner is off (--planner=off)")
+			return
+		}
+		sch := mgr.Schedule()
+		if r.URL.Query().Get("format") == "frame" {
+			// The Gantt panel's wide frame: one column per unit, labelled
+			// "<first domain> · <unit>" so rows group by colocation domain.
+			prefix := map[string]string{}
+			for _, u := range sch.Units {
+				if len(u.Domains) > 0 {
+					prefix[u.Name] = u.Domains[0]
+				}
+			}
+			writeJSON(w, http.StatusOK, engine.ScheduleFrame(sch, prefix))
+			return
+		}
+		writeJSON(w, http.StatusOK, sch)
+	})
+	mux.HandleFunc("POST /quote", func(w http.ResponseWriter, r *http.Request) {
+		if mgr.PlannerMode() == engine.PlannerOff {
+			writeErr(w, http.StatusNotFound, "planner is off (--planner=off)")
+			return
+		}
+		var req api.ReserveRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid body: "+err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, mgr.Quote(req))
 	})
 
 	mux.HandleFunc("GET /reservation/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -779,6 +828,14 @@ func writeMetrics(w io.Writer, snap engine.MetricsSnapshot, host metrics.HostSta
 	mw.Counter("hitl_releases_total", "Reservations ended (any reason) since start.", float64(snap.Releases), l()...)
 	mw.Counter("hitl_lease_expirations_total", "Reservations reaped for a lapsed lease since start.", float64(snap.LeaseExpiries), l()...)
 	mw.Counter("hitl_start_failures_total", "Environment start failures during reconcile since start.", float64(snap.StartFailures), l()...)
+	if snap.PlannerMode != "" {
+		mw.Gauge("hitl_planner_mode", "Planner mode (value 1 on the active mode's series).", 1, l(metrics.Label{Name: "mode", Value: snap.PlannerMode})...)
+	}
+	if snap.PlannerMode != "" && snap.PlannerMode != engine.PlannerOff {
+		mw.Counter("hitl_plan_slip_seconds_sum", "Sum over grants of (actual start - first planned start), seconds; in shadow mode this measures how well the plan predicts greedy placement.", snap.Slip.Sum, l()...)
+		mw.Counter("hitl_plan_slip_seconds_count", "Grants that had a planned start.", float64(snap.Slip.Count), l()...)
+		mw.Counter("hitl_plan_early_starts_total", "Grants that started before their first planned start.", float64(snap.Slip.Early), l()...)
+	}
 
 	if host.Load1OK {
 		mw.Gauge("hitl_host_load1", "Host 1-minute load average.", host.Load1, l()...)

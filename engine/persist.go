@@ -32,6 +32,8 @@ type persistedItem struct {
 	Key         string            `json:"ssh_public_key"`
 	Members     []persistedMember `json:"members"`
 	Within      string            `json:"within,omitempty"`
+	EstimateKey string            `json:"estimate_key,omitempty"`
+	Expected    int               `json:"expected_seconds,omitempty"`
 }
 
 type persistedQueue struct {
@@ -55,7 +57,8 @@ func (m *Manager) persistLocked() {
 	}
 	q := persistedQueue{Version: 1}
 	for _, r := range m.items {
-		it := persistedItem{Reservation: *r, Key: m.keys[r.ID], Within: m.within[r.ID]}
+		it := persistedItem{Reservation: *r, Key: m.keys[r.ID], Within: m.within[r.ID],
+			EstimateKey: m.estKey[r.ID], Expected: m.expected[r.ID]}
 		it.Reservation.Scratchpad = append([]api.Note(nil), r.Scratchpad...)
 		for _, mb := range m.members[r.ID] {
 			it.Members = append(it.Members, persistedMember{Want: mb.want, Type: mb.typ, Caps: mb.caps})
@@ -151,6 +154,12 @@ func (m *Manager) loadQueue() {
 		m.members[r.ID] = mbs
 		if it.Within != "" {
 			m.within[r.ID] = it.Within
+		}
+		if it.EstimateKey != "" {
+			m.estKey[r.ID] = it.EstimateKey
+		}
+		if it.Expected > 0 {
+			m.expected[r.ID] = it.Expected
 		}
 		if mbs[0].want != "" {
 			m.want[r.ID] = mbs[0].want

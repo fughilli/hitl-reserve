@@ -22,5 +22,8 @@ go_test(
     name = "hitl-schedsim_test",
     srcs = ["main_test.go"],
     embed = [":hitl-schedsim_lib"],
-    deps = ["//api"],
+    deps = [
+        "//api",
+        "//engine",
+    ],
 )
