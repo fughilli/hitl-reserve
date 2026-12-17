@@ -261,6 +261,12 @@ func (m *Manager) Feasible(req api.ReserveRequest) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.feasibleLocked(mbs, within)
+}
+
+// feasibleLocked: could some set of this host's units (busy or not) ever serve
+// these members? nil, or an ErrBadShape error saying why not.
+func (m *Manager) feasibleLocked(mbs []member, within string) error {
 	if m.maxConcurrent > 0 && len(mbs) > m.maxConcurrent {
 		return fmt.Errorf("%w: %d units exceeds the host's --max-concurrent %d", ErrBadShape, len(mbs), m.maxConcurrent)
 	}
@@ -362,4 +368,19 @@ func (m *Manager) featuresLocked() []string {
 		return []string{"shape", "quote"}
 	}
 	return []string{"shape"}
+}
+
+// shapeUnservableLocked reports whether a queued SHAPED reservation can no longer
+// be granted by any unit set on this host, busy or not: some unit still serves each
+// member, but not enough of them together (a colocation group lost a board to
+// hot-unplug, or the queue was restored over a changed catalog). Its view is then
+// Blocked=no-unit, like a single request whose units all left, so the client gives
+// up instead of waiting out its stall timeout. A plain request is covered by its
+// candidate set alone (hot-plug hosts deliberately queue it until a unit appears).
+func (m *Manager) shapeUnservableLocked(id string) bool {
+	mbs := m.members[id]
+	if len(mbs) < 2 && m.within[id] == "" {
+		return false
+	}
+	return m.feasibleLocked(mbs, m.within[id]) != nil
 }
