@@ -315,6 +315,13 @@ The catalog is declarative JSON. The four hardware scenarios in one file:
   queuing it; `--schedule-log PATH` appends the plan as JSON lines for a log
   shipper. Both 404 with the planner off. Metrics: `hitl_planner_mode`,
   `hitl_plan_slip_seconds_{sum,count}`, `hitl_plan_early_starts_total`.
+- **Schedule metrics** (`GET /metrics/schedule`, every planner mode): the plan as
+  a few Prometheus series for the live schedule view, small enough to scrape every
+  5 s from the rig's own Alloy (no other host involved): `hitl_schedule_event{unit,
+  seq,state,kind}` = Unix seconds at which `unit` starts showing `state` (one series
+  per change point, 2 h horizon, at most 16 per unit; running holds only with the
+  planner off), `hitl_schedule_generated_seconds` (liveness + daemon clock) and
+  `hitl_schedule_planner{mode}`.
 - **Queue persistence:** with `--state-dir`, the queue is written through to
   `queue.json` on every change; after a restart queued reservations come back with
   their ids and order (their lease restarts at one full lease), while reservations

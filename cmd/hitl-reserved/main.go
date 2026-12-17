@@ -477,6 +477,14 @@ func routes(ctx context.Context, mgr *engine.Manager, reg *shared.Registry, work
 		writeMetrics(w, mgr.Metrics(), metrics.ReadHost())
 	})
 
+	// The plan as a few Prometheus series (schedule_metrics.go): scraped every few
+	// seconds by the rig's own Alloy for the live schedule view. Served in every
+	// planner mode (with the planner off: running holds only).
+	mux.HandleFunc("GET /metrics/schedule", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		writeScheduleMetrics(w, mgr.Schedule())
+	})
+
 	mux.HandleFunc("POST /reserve", func(w http.ResponseWriter, r *http.Request) {
 		var req api.ReserveRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {

@@ -6,6 +6,7 @@ package engine
 import (
 	"context"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/fughilli/hitl-reserve/api"
@@ -214,4 +215,104 @@ func (m *Manager) Replan(ctx context.Context) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.reconcileLocked(ctx)
+}
+
+// ScheduleEvent is one change point of one unit's row in the schedule view: from
+// At on, the unit shows State ("" = free) until its next event.
+type ScheduleEvent struct {
+	Unit  string
+	Seq   int
+	State string
+	Kind  string // "running", "planned" or "free"
+	At    time.Time
+}
+
+// Defaults for ScheduleEvents (GET /metrics/schedule).
+const (
+	ScheduleHorizon      = 2 * time.Hour
+	ScheduleMaxPerUnit   = 16
+	scheduleFreeState    = "free"
+	scheduleKindRunning  = "running"
+	scheduleKindPlanned  = "planned"
+	scheduleKindFreeSlot = "free"
+)
+
+// ScheduleEvents flattens a schedule into per-unit change points, the long form a
+// Prometheus instant query returns and the Gantt panel partitions by unit (see
+// tools/schedsim/grafana_gantt.py for the wide-frame twin, ScheduleFrame). Every
+// unit gets at least one event (free, or its running holder from its start), then
+// one per planned slot start and per slot end, up to `horizon` past GeneratedAt and
+// at most maxPerUnit events per unit. With planned=false only running holds are
+// exported (the planner is off: its slots are not what will happen). Labels match
+// ScheduleFrame's ("<shape> <owner> #<id>", "(planned[, binding][, backfilled])").
+func ScheduleEvents(s api.Schedule, planned bool, horizon time.Duration, maxPerUnit int) []ScheduleEvent {
+	type span struct {
+		a, b  time.Time
+		label string
+		kind  string
+	}
+	label := func(sl api.ScheduleSlot) string {
+		l := strings.ReplaceAll(sl.Shape, "[]", "[any]") + " " + sl.Owner + " #" + sl.ID
+		if !sl.Running {
+			l += " (planned"
+			if sl.Binding {
+				l += ", binding"
+			}
+			if sl.Backfilled {
+				l += ", backfilled"
+			}
+			l += ")"
+		}
+		return l
+	}
+	end := s.GeneratedAt.Add(horizon)
+	byUnit := map[string][]span{}
+	for _, sl := range s.Slots {
+		if len(sl.Units) == 0 || (!sl.Running && !planned) || !sl.Start.Before(end) {
+			continue
+		}
+		kind := scheduleKindPlanned
+		if sl.Running {
+			kind = scheduleKindRunning
+		}
+		for _, u := range sl.Units {
+			byUnit[u] = append(byUnit[u], span{sl.Start, sl.End, label(sl), kind})
+		}
+	}
+	var out []ScheduleEvent
+	for _, u := range s.Units {
+		spans := byUnit[u.Name]
+		sort.Slice(spans, func(i, j int) bool { return spans[i].a.Before(spans[j].a) })
+		var evs []ScheduleEvent
+		add := func(at time.Time, state, kind string) {
+			if n := len(evs); n > 0 && evs[n-1].State == state {
+				return
+			}
+			if n := len(evs); n > 0 && !at.After(evs[n-1].At) {
+				evs[n-1].State, evs[n-1].Kind = state, kind // same instant: the later wins
+				return
+			}
+			evs = append(evs, ScheduleEvent{Unit: u.Name, State: state, Kind: kind, At: at})
+		}
+		if len(spans) == 0 || spans[0].a.After(s.GeneratedAt) {
+			add(s.GeneratedAt, scheduleFreeState, scheduleKindFreeSlot)
+		}
+		for i, sp := range spans {
+			add(sp.a, sp.label, sp.kind)
+			if i+1 < len(spans) && !spans[i+1].a.After(sp.b) {
+				continue // the next slot starts as this one ends: no free gap
+			}
+			if sp.b.Before(end) {
+				add(sp.b, scheduleFreeState, scheduleKindFreeSlot)
+			}
+		}
+		if maxPerUnit > 0 && len(evs) > maxPerUnit {
+			evs = evs[:maxPerUnit]
+		}
+		for i := range evs {
+			evs[i].Seq = i
+		}
+		out = append(out, evs...)
+	}
+	return out
 }

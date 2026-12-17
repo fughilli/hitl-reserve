@@ -34,8 +34,11 @@ go_test(
         "plan_test.go",
         "priority_test.go",
         "provision_test.go",
+        "schedule_events_test.go",
         "shape_test.go",
         "shared_component_test.go",
+        "unservable_test.go",
+        "wallclock_test.go",
     ],
     embed = [":engine"],
     deps = [
