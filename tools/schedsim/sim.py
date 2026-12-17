@@ -177,6 +177,7 @@ class Sim:
         self.planned_first = {}  # job id -> first planned start (plan stability)
         self.hosts = sorted({u.host for u in self.units})
         self.gang_seq = 0
+        self.live = {}  # job id -> (job, units, start) for running jobs (plan policies)
 
     # -- events --
     def push(self, t, kind, payload):
@@ -199,9 +200,22 @@ class Sim:
                 self.take_snapshot()
             self.now = t
             getattr(self, "on_" + kind)(p)
-            if kind == "migrate" and (self.queue or any(e[0] >= t for e in self.ev if e[2] != "migrate")):
+            # Keep migrating while other events are pending (arrivals, finishes, gang
+            # timers) or something is running. With neither, nothing can ever change
+            # again and the queue left over can never start: stop, and count those
+            # jobs as unstarted, instead of re-pushing "migrate" forever.
+            if kind == "migrate" and (self.live or any(e[2] != "migrate" for e in self.ev)):
                 self.push(t + MIGRATE_EVERY, "migrate", None)
         return self
+
+    def servable(self, job) -> bool:
+        """Whether ANY set of the fleet's units (busy or not) could ever run job: its
+        n members, pins, caps and colocation. The real daemon rejects such a request
+        at once (400 "no set of N units ..."), and the client fails over to another
+        rig or fails the test, so it never queues (e.g. a pin to a unit that has
+        since left the fleet)."""
+        cands = [u for u in self.units if serves(u, job)]
+        return any(self.pick_set(job, g) is not None for g in self.colocated_sets(job, cands))
 
     # -- shared helpers --
     def hold(self, job, units, t0, label_kind="work"):
@@ -218,6 +232,9 @@ class Sim:
 
     # ================================================================ today
     def on_arrive(self, job):
+        if not self.servable(job):
+            job["unservable"] = True
+            return
         if self.policy == "today":
             if job["n"] == 1:
                 self.queue.append({"job": job, "m": 0, "host": None, "vt": job["vt"], "att": None})
@@ -570,7 +587,8 @@ class Sim:
     # ============================================================= metrics
     def metrics(self, t0, t1=None):
         done = [j for j in self.jobs if j["start"] is not None]
-        unstarted = [j for j in self.jobs if j["start"] is None]
+        unservable = [j for j in self.jobs if j.get("unservable")]
+        unstarted = [j for j in self.jobs if j["start"] is None and not j.get("unservable")]
         by = defaultdict(list)
         for j in done:
             by[shape_of(j)].append(j)
@@ -594,7 +612,7 @@ class Sim:
         stab = [j["start"] - self.planned_first[j["id"]] for j in done if j["id"] in self.planned_first]
         return {
             "policy": self.policy,
-            "jobs": len(done), "unstarted": len(unstarted),
+            "jobs": len(done), "unstarted": len(unstarted), "unservable": len(unservable),
             "makespan_h": span / 3600.0,
             "c6_busy_util": busy / (len(c6) * span),
             "c6_work_util": work / (len(c6) * span),

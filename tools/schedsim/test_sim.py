@@ -69,6 +69,22 @@ class GangTests(unittest.TestCase):
         self.assertIsNone(js["j0"]["start"])
 
 
+class UnservableTests(unittest.TestCase):
+    def test_unservable_jobs_never_queue_and_the_run_ends(self):
+        # A pin to a board that left the fleet (caprec, 12-14: c6-cb1264) used to
+        # loop plan-fed forever: the job stayed queued and "migrate" re-pushed itself.
+        gone = dict(job(1, 5, 60), pins=["c6-gone"])
+        big = job(2, 6, 60, n=4)  # no AP domain has 4 boards
+        for policy in ("today", "atomic", "plan", "plan-fed"):
+            with self.subTest(policy=policy):
+                s, js = run([job(0, 0, 60), gone, big, job(3, 10, 60)], policy)
+                self.assertTrue(js["j1"].get("unservable") and js["j2"].get("unservable"))
+                self.assertIsNone(js["j1"]["start"])
+                self.assertIsNotNone(js["j3"]["start"], "servable work still runs")
+                m = s.metrics(0.0)
+                self.assertEqual((m["unservable"], m["unstarted"], m["jobs"]), (2, 0, 2))
+
+
 class ScarceTests(unittest.TestCase):
     def test_scarce_first_keeps_the_analyzer_for_analyzer_work(self):
         # Every board but the analyzer one (a3) is busy when a plain job and an
