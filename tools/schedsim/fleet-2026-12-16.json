@@ -1,0 +1,28 @@
+{
+  "comment": "The units the 2026-12-16 journals cover (rig-1/2/4/5; rig-3 was down, amd-rig/mac daemons are phone-only and saw no pool traffic), with capabilities from each rig's live /status. Colocation domains follow the registry model in docs/design/colocated-scheduling.md: each rig's C6s share that rig's provisioning AP (the 'ap:' domain a mesh gang must fit inside). rig-4/rig-5 sit in one rack ('rack:lab-b'), which the sim does not use yet (no request today asks for a rack-wide gang).",
+  "domains": {
+    "ap:rig-1": {"kind": "rf", "parent": "rack:lab-a"},
+    "ap:rig-2": {"kind": "rf", "parent": "rack:lab-a"},
+    "ap:rig-4": {"kind": "rf", "parent": "rack:lab-b"},
+    "ap:rig-5": {"kind": "rf", "parent": "rack:lab-b"},
+    "rack:lab-a": {"kind": "rack"},
+    "rack:lab-b": {"kind": "rack"}
+  },
+  "units": [
+    {"name": "c6-107950", "host": "hitl-rig-1", "type": "esp32c6", "domains": ["ap:rig-1"], "caps": ["flash", "improv", "jtag", "led-strip", "wss-app"]},
+    {"name": "c6-123170", "host": "hitl-rig-1", "type": "esp32c6", "domains": ["ap:rig-1"], "caps": ["flash", "improv", "jtag", "led-strip", "wss-app"]},
+    {"name": "c6-711130", "host": "hitl-rig-1", "type": "esp32c6", "domains": ["ap:rig-1"], "caps": ["flash", "improv", "jtag", "led-strip", "wss-app"]},
+    {"name": "c6-711f48", "host": "hitl-rig-1", "type": "esp32c6", "domains": ["ap:rig-1"], "caps": ["flash", "improv", "jtag", "led-strip", "wss-app"]},
+    {"name": "pi-ledmapper-1", "host": "hitl-rig-1", "type": "led-mapper-pi", "pin_only": true, "domains": ["ap:rig-1"], "caps": ["improv", "led-strip", "logic-analyzer", "logic-analyzer-led-strip", "spi-fpga", "wss-app"]},
+    {"name": "pi-ledmapper-2", "host": "hitl-rig-1", "type": "led-mapper-pi", "pin_only": true, "domains": ["ap:rig-1"], "caps": ["improv", "led-strip", "spi-fpga", "wss-app"]},
+    {"name": "c6-003f08", "host": "hitl-rig-2", "type": "esp32c6", "domains": ["ap:rig-2"], "caps": ["flash", "improv", "jtag", "led-strip", "logic-analyzer", "logic-analyzer-led-strip", "wss-app"]},
+    {"name": "c6-fa0324", "host": "hitl-rig-2", "type": "esp32c6", "domains": ["ap:rig-2"], "caps": ["flash", "improv", "jtag", "led-strip", "logic-analyzer", "logic-analyzer-led-strip", "wss-app"]},
+    {"name": "c6-10ffcc", "host": "hitl-rig-2", "type": "esp32c6", "domains": ["ap:rig-2"], "caps": ["flash", "improv", "jtag", "led-strip", "wss-app"]},
+    {"name": "c6-11f914", "host": "hitl-rig-2", "type": "esp32c6", "domains": ["ap:rig-2"], "caps": ["flash", "improv", "jtag", "led-strip", "wss-app"]},
+    {"name": "c6-71226c", "host": "hitl-rig-2", "type": "esp32c6", "domains": ["ap:rig-2"], "caps": ["flash", "improv", "jtag", "led-strip", "wss-app"]},
+    {"name": "c6-86ff9c", "host": "hitl-rig-4", "type": "esp32c6", "domains": ["ap:rig-4"], "caps": ["flash", "improv", "jtag", "led-strip", "wss-app"]},
+    {"name": "c6-877188", "host": "hitl-rig-4", "type": "esp32c6", "domains": ["ap:rig-4"], "caps": ["flash", "improv", "jtag", "led-strip", "wss-app"]},
+    {"name": "c6-70dba8", "host": "hitl-rig-5", "type": "esp32c6", "domains": ["ap:rig-5"], "caps": ["flash", "improv", "jtag", "led-strip", "wss-app"]},
+    {"name": "c6-ca3a70", "host": "hitl-rig-5", "type": "esp32c6", "domains": ["ap:rig-5"], "caps": ["flash", "improv", "jtag", "led-strip", "wss-app"]}
+  ]
+}

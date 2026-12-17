@@ -68,6 +68,10 @@ work. A batch of reservations fills every free unit in one reconcile pass; a fai
 start drops that reservation (surfaced to the client as `released` with a message)
 and the pass continues so one bad unit can't strand the queue.
 
+Proposed (not implemented): colocation domains, multi-unit shaped reservations
+granted atomically, and a spatiotemporal planner shared across hosts; see
+[design/colocated-scheduling.md](design/colocated-scheduling.md).
+
 ### Host concurrency cap
 
 `--max-concurrent N` (`WithMaxConcurrent`) bounds how many reservations may be
