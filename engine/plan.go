@@ -153,7 +153,10 @@ func (m *Manager) estimateLocked(r *api.Reservation) time.Duration {
 	if t == "" && len(m.members[r.ID]) > 0 {
 		t = m.members[r.ID][0].typ
 	}
-	return m.holdEstimateLocked(t)
+	if d := m.holdEstimateLocked(t); d > minEstimate {
+		return d
+	}
+	return minEstimate
 }
 
 // recordEstimateLocked folds a finished hold into every key of the reservation.
@@ -222,7 +225,13 @@ func (m *Manager) componentNeighbours() [][]int {
 // reservation in planning order. If extra is non-nil it is planned LAST, as a
 // quote (never binding on anything else).
 func (m *Manager) planLocked(extra *api.Reservation) []plannedSlot {
-	now := m.now()
+	return m.planAtLocked(m.now(), extra)
+}
+
+// planAtLocked is planLocked at a given instant. A caller that compares slot times
+// to "now" must plan at the SAME instant it compares against: with a wall clock,
+// two reads differ, and a slot planned to start "now" would look a few ns late.
+func (m *Manager) planAtLocked(now time.Time, extra *api.Reservation) []plannedSlot {
 	nb := m.componentNeighbours()
 	busy := make([][]interval, len(m.units))
 	idx := map[string]int{}
@@ -464,7 +473,7 @@ func (m *Manager) assignScarce(mbs []member, within string, cands []int, room ma
 // planning order) whose slot starts now, with its units.
 func (m *Manager) nextPlannedLocked() ([]int, *api.Reservation) {
 	now := m.now()
-	for _, ps := range m.planLocked(nil) {
+	for _, ps := range m.planAtLocked(now, nil) {
 		if ps.running || ps.units == nil || ps.start.After(now) {
 			continue
 		}

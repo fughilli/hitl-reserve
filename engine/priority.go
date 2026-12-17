@@ -354,7 +354,7 @@ func (m *Manager) annotateQueuedLocked(cp *api.Reservation, qm queueModel) {
 	switch {
 	case m.cordoned:
 		cp.Blocked = api.BlockedCordoned
-	case len(cands) == 0:
+	case len(cands) == 0, m.shapeUnservableLocked(cp.ID):
 		cp.Blocked = api.BlockedNoUnit
 	default:
 		if eta, ok := m.etaLocked(cands, qm.ahead(idx, cands)); ok {

@@ -13,8 +13,7 @@ import (
 
 const quoteID = "\x00quote"
 
-func (m *Manager) slotsLocked(plan []plannedSlot) []api.ScheduleSlot {
-	now := m.now()
+func (m *Manager) slotsLocked(plan []plannedSlot, now time.Time) []api.ScheduleSlot {
 	var out []api.ScheduleSlot
 	for _, ps := range plan {
 		r := ps.r
@@ -44,12 +43,13 @@ func (m *Manager) slotsLocked(plan []plannedSlot) []api.ScheduleSlot {
 func (m *Manager) Schedule() api.Schedule {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	sch := api.Schedule{Host: m.host, Mode: m.planCfg.Mode, GeneratedAt: m.now(),
+	now := m.now()
+	sch := api.Schedule{Host: m.host, Mode: m.planCfg.Mode, GeneratedAt: now,
 		ReserveAfter: m.planCfg.ReserveAfter.Seconds()}
 	for _, u := range m.units {
 		sch.Units = append(sch.Units, api.ScheduleUnit{Name: u.Name, Type: u.Type, Domains: append([]string(nil), u.Domains...)})
 	}
-	sch.Slots = m.slotsLocked(m.planLocked(nil))
+	sch.Slots = m.slotsLocked(m.planAtLocked(now, nil), now)
 	return sch
 }
 
@@ -152,7 +152,7 @@ func (m *Manager) Quote(req api.ReserveRequest) api.Quote {
 		delete(m.expected, quoteID)
 	}()
 	q.EstimateSeconds = m.estimateLocked(r).Seconds()
-	for _, ps := range m.planLocked(r) {
+	for _, ps := range m.planAtLocked(now, r) {
 		if ps.r != r || ps.units == nil {
 			continue
 		}
