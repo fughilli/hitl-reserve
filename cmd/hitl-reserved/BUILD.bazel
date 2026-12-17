@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "main.go",
         "schedule_log.go",
+        "schedule_metrics.go",
         "status_page.go",
         "wifi_routes.go",
     ],
@@ -36,6 +37,7 @@ go_test(
         "domains_flag_test.go",
         "maintenance_test.go",
         "queue_test.go",
+        "schedule_metrics_test.go",
         "schedule_routes_test.go",
         "shape_routes_test.go",
         "status_page_test.go",
