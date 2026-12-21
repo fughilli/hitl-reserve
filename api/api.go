@@ -372,6 +372,10 @@ type Status struct {
 	// "queued behind busy units".
 	MaxConcurrent         int            `json:"max_concurrent,omitempty"`
 	MaxConcurrentPerClass map[string]int `json:"max_concurrent_per_class,omitempty"`
+	// Limits is the full live-limits view (values, where they came from, the flag
+	// defaults and live usage). MaxConcurrent/MaxConcurrentPerClass mirror it for
+	// older clients. Omitted by a daemon that predates runtime limits.
+	Limits *Limits `json:"limits,omitempty"`
 	// QueueByClass counts queued reservations per scheduling class (every class is
 	// present, possibly 0). PriorityAgingSeconds is each class's aging offset. Both
 	// are omitted by a daemon that predates priorities.
@@ -507,4 +511,49 @@ type Quote struct {
 	StartSeconds    *float64   `json:"start_seconds,omitempty"`
 	Units           []string   `json:"units,omitempty"`
 	EstimateSeconds float64    `json:"estimate_seconds,omitempty"`
+}
+
+// Limit sources (Limits.Source).
+const (
+	LimitsSourceFlags = "flags" // the daemon's --max-concurrent* flags
+	LimitsSourceAdmin = "admin" // set at runtime via PUT /admin/limits (persisted)
+)
+
+// LimitsRequest is the body of PUT /admin/limits. A nil MaxConcurrent keeps the
+// host cap (0 = unlimited). PerClass entries merge into the live caps: N > 0 sets
+// a class cap, 0 removes it; with Replace, PerClass replaces the whole map.
+type LimitsRequest struct {
+	MaxConcurrent *int           `json:"max_concurrent,omitempty"`
+	PerClass      map[string]int `json:"per_class,omitempty"`
+	Replace       bool           `json:"replace,omitempty"`
+	Reason        string         `json:"reason,omitempty"`
+}
+
+// Limits is the live concurrency-limit view (GET /limits, /status.limits).
+type Limits struct {
+	MaxConcurrent int             `json:"max_concurrent"`
+	PerClass      map[string]int  `json:"per_class"`
+	Source        string          `json:"source"`
+	SetAt         *time.Time      `json:"set_at,omitempty"`
+	SetBy         string          `json:"set_by,omitempty"`
+	Reason        string          `json:"reason,omitempty"`
+	Defaults      *LimitsDefaults `json:"defaults,omitempty"`
+	Usage         LimitsUsage     `json:"usage"`
+}
+
+// LimitsDefaults are the flag values (what DELETE /admin/limits returns to).
+type LimitsDefaults struct {
+	MaxConcurrent int            `json:"max_concurrent"`
+	PerClass      map[string]int `json:"per_class"`
+}
+
+// LimitsUsage is what the limits are measured against right now.
+type LimitsUsage struct {
+	ActiveUnits        int            `json:"active_units"`
+	ActiveReservations int            `json:"active_reservations"`
+	ActiveByClass      map[string]int `json:"active_by_class"`
+	UnitsByClass       map[string]int `json:"units_by_class"`
+	Queued             int            `json:"queued"`
+	// QueuedByClass counts waiters by requested unit type ("any" = no type pinned).
+	QueuedByClass map[string]int `json:"queued_by_class"`
 }

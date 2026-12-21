@@ -190,6 +190,8 @@ func main() {
 	scheduleLog := flag.String("schedule-log", "", "append the plan (GET /schedule as one JSON line) to this file every --schedule-log-interval, for a log shipper (e.g. Alloy to Loki); rotated to PATH.1 at 8 MiB. Empty = off.")
 	scheduleLogEvery := flag.Duration("schedule-log-interval", 30*time.Second, "interval for --schedule-log")
 	defaultDomains := flag.String("default-domains", "", "comma-separated colocation domains for units that declare none (overrides the catalog's default_domains; {host} expands to the host name), e.g. ap:{host}")
+	adminTokenFile := flag.String("admin-token-file", "", "bearer token for the admin API (PUT/DELETE /admin/limits); created with a random token when absent. Default <state-dir>/admin-token; \"none\" disables the admin API.")
+	systemdRun := flag.String("systemd-run", "", "systemd-run binary: start each podman environment in its own transient scope (hitl-env-<id>.scope) so a daemon restart/redeploy leaves running reservations alone and the new daemon re-adopts them. Empty = no scopes.")
 	var mounts stringList
 	flag.Var(&mounts, "mount", "extra bind mount for every reservation environment, 'host[:container][:opts]' (repeatable). A host path that doesn't exist at start is skipped, so an optional host resource (e.g. a dbus socket) never breaks a rig that lacks it.")
 	flag.Parse()
@@ -270,13 +272,25 @@ func main() {
 			RawUSB:     *rawUSB,
 			ExtraEnv:   map[string]string{"HITL_BROKER_URL": *brokerURL},
 			Mounts:     mounts,
+			SystemdRun: *systemdRun,
 		})
 	default:
 		log.Fatalf("unknown --runner %q (want podman|darwin|auto)", *runnerKind)
 	}
 
 	if *maxConcurrent > 0 || len(classCaps.m) > 0 {
-		log.Printf("concurrency: host cap=%d per-class=%v", *maxConcurrent, classCaps.m)
+		log.Printf("concurrency: flag defaults host cap=%d per-class=%v (an operator override in %s wins)",
+			*maxConcurrent, classCaps.m, filepath.Join(*stateDir, "limits.json"))
+	}
+	tokPath := *adminTokenFile
+	if tokPath == "" {
+		tokPath = filepath.Join(*stateDir, "admin-token")
+	} else if tokPath == "none" {
+		tokPath = ""
+	}
+	adminToken, err := loadAdminToken(tokPath)
+	if err != nil {
+		log.Fatalf("admin token: %v", err)
 	}
 	for _, u := range res.Units {
 		log.Printf("unit: name=%s type=%s kind=%s ssh-port=%d caps=%v", u.Name, u.Type, u.Kind, u.SSHPort, u.Capabilities)
@@ -313,6 +327,9 @@ func main() {
 	if err := mgr.Recover(ctx); err != nil {
 		log.Printf("startup cleanup: %v", err)
 	}
+	lim := mgr.Limits()
+	log.Printf("limits: live host=%d per-class=%v (source=%s); active units %d, queued %d",
+		lim.MaxConcurrent, lim.PerClass, lim.Source, lim.Usage.ActiveUnits, lim.Usage.Queued)
 	log.Printf("planner: mode=%s reserve-after=%s scarce-penalty=%s", mgr.PlannerMode(), *reserveAfter, *scarcePenalty)
 	if *scheduleLog != "" {
 		go runScheduleLog(ctx, mgr, *scheduleLog, *scheduleLogEvery)
@@ -356,7 +373,7 @@ func main() {
 		stations = wifi.New(*wifiIface, leases, *iwBin)
 		log.Printf("wifi: station stats enabled (iface=%s leases=%s)", *wifiIface, leases)
 	}
-	srv := &http.Server{Addr: *addr, Handler: routes(ctx, mgr, res.Registry, ws, idResolver, stations)}
+	srv := &http.Server{Addr: *addr, Handler: routes(ctx, mgr, res.Registry, ws, idResolver, stations, adminToken)}
 	go func() {
 		<-ctx.Done()
 		sc, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -454,9 +471,10 @@ func sortStrings(s []string) {
 	}
 }
 
-func routes(ctx context.Context, mgr *engine.Manager, reg *shared.Registry, workspace string, idResolver *identity.Resolver, stations *wifi.Stations) http.Handler {
+func routes(ctx context.Context, mgr *engine.Manager, reg *shared.Registry, workspace string, idResolver *identity.Resolver, stations *wifi.Stations, adminToken string) http.Handler {
 	mux := http.NewServeMux()
 	wifiRoutes(mux, mgr, stations)
+	adminRoutes(ctx, mux, mgr, adminToken)
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -831,6 +849,15 @@ func writeMetrics(w io.Writer, snap engine.MetricsSnapshot, host metrics.HostSta
 			l(metrics.Label{Name: "prio_class", Value: h.Prio}, metrics.Label{Name: "caps_class", Value: h.CapsClass}, metrics.Label{Name: "owner_kind", Value: h.OwnerKind})...)
 	}
 
+	mw.Gauge("hitl_limit_max_concurrent", "Live host-wide concurrency cap (0 = unlimited); changes at runtime via PUT /admin/limits.", float64(snap.Limits.MaxConcurrent), l()...)
+	for c, n := range snap.Limits.PerClass {
+		mw.Gauge("hitl_limit_class", "Live per-unit-class concurrency cap.", float64(n), l(metrics.Label{Name: "unit_type", Value: c})...)
+	}
+	for c, n := range snap.Limits.Usage.ActiveByClass {
+		mw.Gauge("hitl_active_units_class", "Units held by active reservations, per unit class.", float64(n), l(metrics.Label{Name: "unit_type", Value: c})...)
+	}
+	mw.Counter("hitl_adopted_total", "Active reservations re-adopted across a daemon restart.", float64(snap.Adopted), l()...)
+	mw.Counter("hitl_adopt_dropped_total", "Active reservations a restart could not re-adopt (environment gone).", float64(snap.AdoptDropped), l()...)
 	mw.Counter("hitl_reservations_total", "Reservations enqueued since start.", float64(snap.Reservations), l()...)
 	mw.Counter("hitl_activations_total", "Reservations that became active since start.", float64(snap.Activations), l()...)
 	mw.Counter("hitl_releases_total", "Reservations ended (any reason) since start.", float64(snap.Releases), l()...)

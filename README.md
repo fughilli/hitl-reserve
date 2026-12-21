@@ -91,6 +91,10 @@ hitl shared logic-analyzer --unit c6-a '{"op":"capture"}'   # use a shared resou
 hitl maintenance                       # cordon the host and wait until it drains
 hitl maintenance --status              # show the current cordon/drain state
 hitl maintenance --release             # lift the cordon; queued reservations resume
+
+hitl limits                            # live concurrency limits + usage, every host
+hitl limits --host URL --set max=6,esp32p4-c6=2 --reason "P4s bookable"   # change live
+hitl limits --host URL --reset         # back to the daemon's flag defaults
 ```
 
 The client generates a throwaway SSH keypair per reservation, authorizes it on the
@@ -146,9 +150,58 @@ enqueued now) and `retry_after_seconds`, the dev back-off hint.
 
 CI does not back off: it reserves with `merge-queue` / `pr-ci` and waits on progress.
 
+### Runtime concurrency limits
+
+`--max-concurrent` and `--max-concurrent-class TYPE=N` are only the **initial
+defaults**. `PUT /admin/limits` changes them live:
+
+```
+curl -X PUT -H "Authorization: Bearer $(cat /var/lib/hitl/admin-token)" \
+  -d '{"max_concurrent":6,"per_class":{"esp32p4-c6":2},"reason":"P4s"}' http://HOST:8087/admin/limits
+```
+
+- `max_concurrent` is the host cap (0 = unlimited); omit it to keep the current one.
+- `per_class` merges into the live class caps: N > 0 sets a cap, 0 removes it.
+  With `"replace": true` it replaces the whole map.
+- **Scale up** admits queued work at once. **Scale down** never touches a running
+  reservation: admission just pauses until usage is under the new cap.
+- The change is written to `<state-dir>/limits.json` and wins over the flags after
+  a restart. `DELETE /admin/limits` (`hitl limits --reset`) returns to the flags.
+- Every change is logged (`limits: host=4 esp32c6=4 -> host=6 … by "…" reason="…"`).
+- `GET /limits` (open) and `/status.limits` show the live values, their source,
+  the flag defaults and live usage (active units per class, queued per class).
+  `/metrics` has `hitl_limit_max_concurrent`, `hitl_limit_class{unit_type}` and
+  `hitl_active_units_class{unit_type}`.
+
+The admin API needs the host's bearer token. `--admin-token-file` defaults to
+`<state-dir>/admin-token`; the daemon creates it (0600, random) on first start, so
+it never passes through a config file or a Nix store path. `--admin-token-file
+none` disables the admin API.
+
+### Restarts and redeploys keep running work
+
+The queue **and** the active reservations are written through to
+`<state-dir>/queue.json`. On start the daemon restores the queue (same ids, same
+order, so polling clients keep their position) and **re-adopts** each active
+reservation whose environment is still running: same id, unit and endpoint, lease
+renewed. It removes only environments nobody holds, and releases an active whose
+environment is gone (the unit goes to the queue).
+
+For environments to outlive the daemon, start them outside its service cgroup:
+`--systemd-run /path/to/systemd-run` starts each podman environment in its own
+transient scope (`hitl-env-<id>.scope` under `machine.slice`). Run the daemon's
+systemd unit with `KillMode=process` too, so a restart signals only the daemon
+(this also covers environments started before the scopes existed). A redeploy
+then restarts the daemon on the new binary while running reservations keep their
+containers and ssh sessions, so a redeploy needs no drain. The darwin runner's
+grants are files plus the Mac's own sshd, so they always survive.
+
+`/metrics`: `hitl_adopted_total`, `hitl_adopt_dropped_total`.
+
 ### Maintenance mode
 
-To take a host out of service (e.g. to redeploy the daemon), `hitl maintenance`
+Cordoning is for hardware work on a host. A daemon redeploy does not need it (see
+above). To take a host out of service, `hitl maintenance`
 **cordons** it: queued reservations stop activating (new reserves still queue and
 hold their position) while active reservations keep running and **drain** on release
 or lease expiry. The command polls until the host is fully drained. The cordon

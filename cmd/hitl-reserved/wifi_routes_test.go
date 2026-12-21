@@ -29,7 +29,7 @@ func TestWifiEndpoint(t *testing.T) {
 				"Station 02:0c:6a:00:00:02 (on wlan0)\n\trx bitrate:\t1.0 MBit/s\n", nil
 		}, nil)
 	mgr := engine.New("h", time.Minute, noopRunner{}, engine.WithUnits([]runner.Unit{{Name: "u0"}, {Name: "u1"}}))
-	srv := httptest.NewServer(routes(context.Background(), mgr, shared.NewRegistry(), "ws", identity.New(identity.ModeNone), st))
+	srv := httptest.NewServer(routes(context.Background(), mgr, shared.NewRegistry(), "ws", identity.New(identity.ModeNone), st, ""))
 	t.Cleanup(srv.Close)
 
 	reserve := func() string {
@@ -74,7 +74,7 @@ func TestWifiEndpoint(t *testing.T) {
 
 func TestWifiEndpointDisabled(t *testing.T) {
 	mgr := engine.New("h", time.Minute, noopRunner{}, engine.WithUnits([]runner.Unit{{Name: "u0"}}))
-	srv := httptest.NewServer(routes(context.Background(), mgr, shared.NewRegistry(), "ws", identity.New(identity.ModeNone), nil))
+	srv := httptest.NewServer(routes(context.Background(), mgr, shared.NewRegistry(), "ws", identity.New(identity.ModeNone), nil, ""))
 	t.Cleanup(srv.Close)
 	id := mgr.Reserve(context.Background(), api.ReserveRequest{Owner: "o", SSHPublicKey: "k"}).ID
 	resp, _ := http.Get(srv.URL + "/reservation/" + id + "/wifi")

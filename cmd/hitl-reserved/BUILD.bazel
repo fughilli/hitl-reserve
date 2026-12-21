@@ -3,6 +3,7 @@ load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
 go_library(
     name = "hitl-reserved_lib",
     srcs = [
+        "admin.go",
         "main.go",
         "schedule_log.go",
         "schedule_metrics.go",
@@ -34,6 +35,7 @@ go_binary(
 go_test(
     name = "hitl-reserved_test",
     srcs = [
+        "admin_test.go",
         "domains_flag_test.go",
         "maintenance_test.go",
         "queue_test.go",

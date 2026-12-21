@@ -70,6 +70,19 @@ type Manager struct {
 	// lets a host protect a per-class shared resource (the USB bus the USB boards
 	// share) without one class's work idling another class's free units.
 	classCap map[string]int
+	// The flag values maxConcurrent/classCap started from, and where the live ones
+	// came from (see limits.go).
+	defaultMax      int
+	defaultClassCap map[string]int
+	limitsSource    string
+	limitsSetAt     *time.Time
+	limitsSetBy     string
+	limitsReason    string
+	// adopting holds active reservations restored from queue.json whose
+	// environments Recover has not yet checked (see persist.go).
+	adopting map[string][]runner.Unit
+	// lastAdopted / lastDropped are what the last Recover re-adopted or dropped.
+	cAdopted, cAdoptDropped uint64
 
 	// stateDir is where the maintenance marker persists (empty = no persistence, the
 	// marker is kept in memory only — used by tests and marker-less deployments).
@@ -219,6 +232,7 @@ func New(host string, lease time.Duration, run runner.Runner, opts ...Option) *M
 		now:          time.Now, aging: map[string]time.Duration{}, defaultHold: DefaultHold,
 		holdEst: map[string]time.Duration{}, progress: map[string]time.Time{},
 		lastPos: map[string]int{}, capsAlias: map[string]string{}, capa: newCapacity(),
+		adopting: map[string][]runner.Unit{},
 	}
 	for k, v := range DefaultAging {
 		m.aging[k] = v
@@ -234,6 +248,7 @@ func New(host string, lease time.Duration, run runner.Runner, opts ...Option) *M
 	for i := range m.units {
 		m.normalizeUnit(&m.units[i])
 	}
+	m.loadLimits()
 	m.loadQueue()
 	// Persisted cordon: if the marker survives from a previous run, start cordoned so
 	// a maintenance window holds across the restart it was taken for.
@@ -296,7 +311,7 @@ func newID() string {
 // Recover clears any stale environments from a previous run, then starts whatever
 // the restored queue (see persist.go) can run.
 func (m *Manager) Recover(ctx context.Context) error {
-	err := m.run.Cleanup(ctx)
+	err := m.adoptOrCleanup(ctx)
 	m.mu.Lock()
 	m.reconcileLocked(ctx)
 	m.mu.Unlock()
@@ -635,6 +650,8 @@ func (m *Manager) Status() api.Status {
 			s.MaxConcurrentPerClass[k] = v
 		}
 	}
+	lim := m.limitsLocked()
+	s.Limits = &lim
 	holders := map[string]*api.Reservation{}
 	for _, r := range m.items {
 		if r.State == api.StateActive {
@@ -735,6 +752,12 @@ type MetricsSnapshot struct {
 	// Planner (plan.go): mode and plan slip.
 	PlannerMode string
 	Slip        SlipStats
+
+	// Limits are the live concurrency limits (limits.go); Adopted/AdoptDropped the
+	// actives the last start re-adopted or had to drop (persist.go).
+	Limits       api.Limits
+	Adopted      uint64
+	AdoptDropped uint64
 }
 
 // Metrics returns a MetricsSnapshot for /metrics.
@@ -787,6 +810,9 @@ func (m *Manager) Metrics() MetricsSnapshot {
 		Active:        actives,
 		Classes:       m.classMetricsLocked(),
 		Capacity:      m.capacitySnapshotLocked(),
+		Limits:        m.limitsLocked(),
+		Adopted:       m.cAdopted,
+		AdoptDropped:  m.cAdoptDropped,
 	}
 	for _, u := range m.units {
 		b := busy[u.Name]
@@ -1141,20 +1167,7 @@ func (m *Manager) nextAssignmentLocked() ([]*runner.Unit, *api.Reservation) {
 		}
 		return out, r
 	}
-	busy := map[string]bool{}
-	activeByClass := map[string]int{}
-	for _, r := range m.items {
-		if r.State == api.StateActive {
-			for _, u := range unitsOf(r) {
-				busy[u] = true
-			}
-		}
-	}
-	for i := range m.units {
-		if busy[m.units[i].Name] {
-			activeByClass[m.units[i].Type]++
-		}
-	}
+	busy, activeByClass := m.activeCountsLocked()
 	// Per-host concurrency cap: don't activate beyond maxConcurrent active UNITS at
 	// once, even when units are free. Surplus reservations stay queued and start as
 	// active ones release. 0 = unlimited.
@@ -1207,6 +1220,40 @@ func (m *Manager) nextAssignmentLocked() ([]*runner.Unit, *api.Reservation) {
 		return out, r
 	}
 	return nil, nil
+}
+
+// activeCountsLocked returns the units held by active reservations and the count
+// per unit class. A held unit discovery has not re-listed yet (one re-adopted
+// after a restart) is classed by the type the reservation recorded, so it still
+// counts against its class cap.
+func (m *Manager) activeCountsLocked() (map[string]bool, map[string]int) {
+	typeOf := map[string]string{}
+	for _, u := range m.units {
+		typeOf[u.Name] = u.Type
+	}
+	busy := map[string]bool{}
+	byClass := map[string]int{}
+	for _, r := range m.items {
+		if r.State != api.StateActive {
+			continue
+		}
+		for i, u := range unitsOf(r) {
+			if busy[u] {
+				continue
+			}
+			busy[u] = true
+			t, ok := typeOf[u]
+			if !ok {
+				if i < len(r.UnitTypes) {
+					t = r.UnitTypes[i]
+				} else {
+					t = r.UnitType
+				}
+			}
+			byClass[t]++
+		}
+	}
+	return busy, byClass
 }
 
 // unitServesLocked reports whether unit could host any member of queued

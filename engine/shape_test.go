@@ -261,11 +261,8 @@ func TestQueuePersistsAcrossRestart(t *testing.T) {
 		t.Fatalf("setup: %s %s %s", act.State, q1.State, q2.State)
 	}
 
-	fr := newFakeRunner()
+	fr := newFakeRunner() // cannot re-adopt (no runner.Adopter)
 	m2 := New("h", time.Minute, fr, WithUnits(units), dom, WithStateDir(dir))
-	if _, err := m2.Get(act.ID); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("an active reservation must not survive a restart (its environment is gone): %v", err)
-	}
 	g, err := m2.Get(q1.ID)
 	if err != nil || g.State != api.StateQueued || g.Size != 2 {
 		t.Fatalf("queued gang not restored: %+v %v", g, err)
@@ -277,6 +274,9 @@ func TestQueuePersistsAcrossRestart(t *testing.T) {
 	// Recover starts what can run, in the old order, with the old members.
 	if err := m2.Recover(ctx); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := m2.Get(act.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("a runner that cannot re-adopt must drop the old active on Recover: %v", err)
 	}
 	g, _ = m2.Get(q1.ID)
 	if g.State != api.StateActive || len(g.Units) != 2 {

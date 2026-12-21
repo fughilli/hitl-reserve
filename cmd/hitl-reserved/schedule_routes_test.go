@@ -28,7 +28,7 @@ func planServer(t *testing.T, mode string) (*httptest.Server, *engine.Manager) {
 	mgr := engine.New("rig", time.Hour, noopRunner{}, engine.WithUnits(units),
 		engine.WithDomains(map[string]api.DomainInfo{"ap:r": {Kind: "rf"}}, nil),
 		engine.WithPlanner(engine.PlannerConfig{Mode: mode}))
-	srv := httptest.NewServer(routes(context.Background(), mgr, shared.NewRegistry(), "ws", identity.New(identity.ModeNone), nil))
+	srv := httptest.NewServer(routes(context.Background(), mgr, shared.NewRegistry(), "ws", identity.New(identity.ModeNone), nil, ""))
 	t.Cleanup(srv.Close)
 	return srv, mgr
 }

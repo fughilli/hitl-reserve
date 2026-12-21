@@ -18,6 +18,7 @@ go_library(
 go_test(
     name = "runner_test",
     srcs = [
+        "adopt_test.go",
         "boardid_test.go",
         "darwin_test.go",
         "podman_test.go",

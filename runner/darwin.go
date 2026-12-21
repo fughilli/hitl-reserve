@@ -115,6 +115,32 @@ func (d *DarwinRunner) Cleanup(ctx context.Context) error {
 	return d.rebuildAuthorizedKeys()
 }
 
+// Adopt keeps a grant an earlier daemon wrote: the reservation's authline must
+// still be on disk (its holder's ssh sessions never depended on the daemon).
+func (d *DarwinRunner) Adopt(ctx context.Context, id string, unit Unit) error {
+	if _, err := os.Stat(filepath.Join(d.resDir(), id, "authline")); err != nil {
+		return fmt.Errorf("grant %s: %w", id, err)
+	}
+	return d.rebuildAuthorizedKeys()
+}
+
+// CleanupExcept revokes every grant whose reservation id is not in keep.
+func (d *DarwinRunner) CleanupExcept(ctx context.Context, keep map[string]bool) error {
+	ents, err := os.ReadDir(d.resDir())
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	for _, e := range ents {
+		if !keep[e.Name()] {
+			_ = os.RemoveAll(filepath.Join(d.resDir(), e.Name()))
+		}
+	}
+	if err := os.MkdirAll(d.resDir(), 0o700); err != nil {
+		return err
+	}
+	return d.rebuildAuthorizedKeys()
+}
+
 // unitEnv assembles the env forced into the reservation's SSH session, mirroring
 // the podman backend: ExtraEnv, then each component's Env and its resolved
 // Address (as HITL_ADDRESS_<NAME>, plus AddressEnv when there's exactly one

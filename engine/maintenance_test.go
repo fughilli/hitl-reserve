@@ -144,6 +144,11 @@ func TestMarkerPersistsAcrossRestart(t *testing.T) {
 	if m3.Maintenance().Cordoned {
 		t.Fatal("after release, a restarted manager should not be cordoned")
 	}
+	// m2's active reservation was persisted; this runner cannot re-adopt it, so
+	// Recover (always called at daemon start) drops it and frees u0.
+	if err := m3.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
 	b := m3.Reserve(ctx, req("b"))
 	if b.State != api.StateActive {
 		t.Fatalf("uncordoned restart should activate normally, got %s", b.State)

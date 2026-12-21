@@ -1,22 +1,28 @@
 package engine
 
-// Queue persistence: the queue (and which reservations were active) is written
-// through to <state-dir>/queue.json on every change, so a daemon restart (a
-// deploy) no longer drops every waiter. On start, queued reservations come back
-// with their ids, positions and members; their lease restarts at one full lease
-// so live clients have time to heartbeat again. Active reservations do NOT come
-// back: Recover tears down every stale environment, so their holders' sessions are
-// gone; they are logged and dropped, and their clients see 404 and re-queue.
+// Queue persistence: the queue AND the active reservations are written through to
+// <state-dir>/queue.json on every change, so a daemon restart (a deploy) neither
+// drops a waiter nor kills a running job. On start, queued reservations come back
+// with their ids, positions and members; their lease restarts at one full lease so
+// live clients have time to heartbeat again. Active reservations come back too,
+// with the unit specs they started on: Recover asks the runner (runner.Adopter)
+// whether each environment is still running, re-adopts the live ones (same id,
+// endpoint and units; fresh lease) and tears down only the environments nobody
+// holds any more. A runner that cannot adopt falls back to the old behaviour: tear
+// everything down and drop the actives (their clients see 404 and re-queue).
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	"github.com/fughilli/hitl-reserve/api"
+	"github.com/fughilli/hitl-reserve/runner"
 )
 
 const queueFile = "queue.json"
@@ -34,6 +40,9 @@ type persistedItem struct {
 	Within      string            `json:"within,omitempty"`
 	EstimateKey string            `json:"estimate_key,omitempty"`
 	Expected    int               `json:"expected_seconds,omitempty"`
+	// UnitSpecs are the units an ACTIVE reservation holds (member order), so it can
+	// be re-adopted after a restart before discovery has re-listed them.
+	UnitSpecs []runner.Unit `json:"unit_specs,omitempty"`
 }
 
 type persistedQueue struct {
@@ -62,6 +71,9 @@ func (m *Manager) persistLocked() {
 		it.Reservation.Scratchpad = append([]api.Note(nil), r.Scratchpad...)
 		for _, mb := range m.members[r.ID] {
 			it.Members = append(it.Members, persistedMember{Want: mb.want, Type: mb.typ, Caps: mb.caps})
+		}
+		if r.State == api.StateActive {
+			it.UnitSpecs = m.unitSpecsLocked(r)
 		}
 		q.Items = append(q.Items, it)
 	}
@@ -131,10 +143,16 @@ func (m *Manager) loadQueue() {
 	restored, dropped := 0, 0
 	for _, it := range q.Items {
 		r := it.Reservation
-		if r.State != api.StateQueued {
-			dropped++
-			log.Printf("persist: id=%s owner=%q was active on %v before the restart; its environment is gone, dropping it",
-				r.ID, r.Owner, unitsOf(&r))
+		switch r.State {
+		case api.StateQueued:
+		case api.StateActive:
+			if len(unitsOf(&r)) == 0 || len(it.UnitSpecs) != len(unitsOf(&r)) {
+				dropped++
+				log.Printf("persist: id=%s owner=%q was active on %v but has no unit specs (older daemon); dropping it",
+					r.ID, r.Owner, unitsOf(&r))
+				continue
+			}
+		default:
 			continue
 		}
 		if len(it.Members) == 0 {
@@ -144,6 +162,9 @@ func (m *Manager) loadQueue() {
 		r.ExpiresAt = &exp
 		r.Position = 0
 		r.EtaSeconds = nil
+		if r.State == api.StateActive {
+			m.adopting[r.ID] = it.UnitSpecs
+		}
 		rp := &r
 		m.items = append(m.items, rp)
 		m.keys[r.ID] = it.Key
@@ -174,5 +195,110 @@ func (m *Manager) loadQueue() {
 		m.capOnReserveLocked(rp)
 		restored++
 	}
-	log.Printf("persist: restored %d queued reservation(s) from %s (dropped %d that were active)", restored, p, dropped)
+	log.Printf("persist: restored %d queued and %d active (to re-adopt) reservation(s) from %s (dropped %d)",
+		restored-len(m.adopting), len(m.adopting), p, dropped)
+}
+
+// unitSpecsLocked returns the specs of the units an active reservation holds, in
+// member order (a unit missing from the live set falls back to name + type).
+func (m *Manager) unitSpecsLocked(r *api.Reservation) []runner.Unit {
+	names := unitsOf(r)
+	out := make([]runner.Unit, 0, len(names))
+	for i, name := range names {
+		u := runner.Unit{Name: name, Type: r.UnitType}
+		if i < len(r.UnitTypes) {
+			u.Type = r.UnitTypes[i]
+		}
+		if spec, ok := m.adopting[r.ID]; ok && i < len(spec) {
+			u = spec[i]
+		}
+		for _, cur := range m.units {
+			if cur.Name == name {
+				u = cur
+				break
+			}
+		}
+		out = append(out, u)
+	}
+	return out
+}
+
+// adoptOrCleanup reconciles the runner's live environments with the restored
+// reservations (called once from Recover, before anything new starts). With an
+// Adopter runner it keeps every restored active whose environments all still run,
+// drops the rest, and removes only environments no reservation holds. Otherwise it
+// clears everything (the pre-adoption behaviour).
+func (m *Manager) adoptOrCleanup(ctx context.Context) error {
+	m.mu.Lock()
+	pending := m.adopting
+	m.adopting = map[string][]runner.Unit{}
+	m.mu.Unlock()
+
+	ad, ok := m.run.(runner.Adopter)
+	if !ok {
+		m.mu.Lock()
+		for id := range pending {
+			if r := m.findLocked(id); r != nil {
+				log.Printf("adopt: id=%s owner=%q on %v: runner cannot re-adopt; dropping it", id, r.Owner, unitsOf(r))
+				m.capOnHoldEndLocked(r, OutcomeExpired)
+				m.removeLocked(id)
+				m.cAdoptDropped++
+			}
+		}
+		m.persistLocked()
+		m.mu.Unlock()
+		return m.run.Cleanup(ctx)
+	}
+
+	keep := map[string]bool{}
+	ids := make([]string, 0, len(pending))
+	for id := range pending {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		specs := pending[id]
+		alive := true
+		var why error
+		for i, u := range specs {
+			if err := ad.Adopt(ctx, envID(id, i), u); err != nil {
+				alive, why = false, err
+				break
+			}
+		}
+		m.mu.Lock()
+		r := m.findLocked(id)
+		if r == nil {
+			m.mu.Unlock()
+			continue
+		}
+		if alive {
+			for i := range specs {
+				keep[envID(id, i)] = true
+			}
+			m.cAdopted++
+			age := time.Duration(0)
+			if r.StartedAt != nil {
+				age = m.now().Sub(*r.StartedAt).Round(time.Second)
+			}
+			log.Printf("adopt: id=%s owner=%q class=%s units=%v re-adopted (active %s; lease renewed)",
+				id, r.Owner, r.Priority, unitsOf(r), age)
+		} else {
+			log.Printf("adopt: id=%s owner=%q units=%v NOT re-adopted: %v; releasing it", id, r.Owner, unitsOf(r), why)
+			for i := range specs {
+				_ = m.run.Stop(ctx, envID(id, i))
+			}
+			m.capOnHoldEndLocked(r, OutcomeExpired)
+			m.removeLocked(id)
+			m.cAdoptDropped++
+		}
+		m.mu.Unlock()
+	}
+	m.mu.Lock()
+	m.persistLocked()
+	if len(keep) > 0 {
+		m.hookFirstActive(ctx) // the host is in use again (idempotent hook)
+	}
+	m.mu.Unlock()
+	return ad.CleanupExcept(ctx, keep)
 }
