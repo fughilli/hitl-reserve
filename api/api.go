@@ -280,6 +280,16 @@ type ComponentStatus struct {
 	Type         string   `json:"type,omitempty"`
 	Kind         string   `json:"kind,omitempty"`         // "usb" | "network" | ...
 	Capabilities []string `json:"capabilities,omitempty"` // from the resource type + extras
+	// Board identity, read live from sysfs at the time of the query (USB components
+	// whose device resolves to an attached board): DevicePath is the catalog's host
+	// device path, Port the physical USB port id (e.g. "8-1"), Serial the attached
+	// board's USB serial. MatchSerial / SerialPinned: the component only accepts the
+	// board with that serial (a reservation fails if another one is attached).
+	DevicePath   string `json:"device_path,omitempty"`
+	Port         string `json:"port,omitempty"`
+	Serial       string `json:"serial,omitempty"`
+	MatchSerial  string `json:"match_serial,omitempty"`
+	SerialPinned bool   `json:"serial_pinned,omitempty"`
 }
 
 // UnitStatus is one reservable unit's slice of a host's Status.
@@ -290,7 +300,9 @@ type UnitStatus struct {
 	PinOnly      bool              `json:"pin_only,omitempty"`     // reachable only by an explicit Unit/UnitType target
 	Capabilities []string          `json:"capabilities,omitempty"` // union (components + shared-resource bindings)
 	Components   []ComponentStatus `json:"components,omitempty"`
-	Active       *Reservation      `json:"active"` // this unit's holder, or null if free
+	// SerialPinned is true when any component pins a board serial (MatchSerial).
+	SerialPinned bool         `json:"serial_pinned,omitempty"`
+	Active       *Reservation `json:"active"` // this unit's holder, or null if free
 	// BlockedBy names the active unit holding a component this unit shares (so this
 	// unit can't start until it releases); empty when the unit is free or active.
 	BlockedBy string `json:"blocked_by,omitempty"`

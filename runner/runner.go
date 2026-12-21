@@ -38,6 +38,10 @@ type Component struct {
 	// Env are environment variables set in the environment for this component
 	// (e.g. an adapter serial so a debugger targets this exact board).
 	Env map[string]string
+	// MatchSerial, when set, pins the component to ONE board: a reservation fails
+	// unless the board attached at its device reports this USB serial. Leave it
+	// empty to key the component by its device (e.g. a USB port) alone.
+	MatchSerial string
 	// Address is a network component's reachable address (host or ip[:port]);
 	// injected into the environment (see PodmanConfig.AddressEnv) so the holder can
 	// dial it. Empty for USB components.

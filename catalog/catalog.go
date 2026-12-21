@@ -81,6 +81,7 @@ type ComponentSpec struct {
 	Env          map[string]string `json:"env,omitempty"`
 	Address      string            `json:"address,omitempty"`      // network reachability
 	Capabilities []string          `json:"capabilities,omitempty"` // extras beyond the type
+	MatchSerial  string            `json:"match_serial,omitempty"` // pin ONE board's USB serial (runner.Component.MatchSerial)
 }
 
 // UnitSpec is one reservable unit.
@@ -314,12 +315,13 @@ func (c *Catalog) Resolve(factories map[string]BrokerFactory) (*Resolved, error)
 // resolveComponent expands a ComponentSpec against its resource type.
 func (c *Catalog) resolveComponent(cs ComponentSpec) (runner.Component, error) {
 	rc := runner.Component{
-		Name:    cs.Name,
-		Type:    cs.Type,
-		Kind:    cs.Kind,
-		Devices: cs.Devices,
-		Env:     cs.Env,
-		Address: cs.Address,
+		Name:        cs.Name,
+		Type:        cs.Type,
+		Kind:        cs.Kind,
+		Devices:     cs.Devices,
+		Env:         cs.Env,
+		MatchSerial: cs.MatchSerial,
+		Address:     cs.Address,
 	}
 	capSet := map[string]bool{}
 	if cs.Type != "" {
