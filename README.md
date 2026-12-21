@@ -273,6 +273,16 @@ The catalog is declarative JSON. The four hardware scenarios in one file:
 - A **shared resource** is declared once and *bound* per unit (its `config` is
   broker-defined — for the analyzer, the channels that tap that unit); the binding
   contributes capabilities the unit advertises so tests can select on them.
+- **Board identity.** Key a USB component by its **port**
+  (`"devices": ["/dev/serial/by-path/pci-…-usb-0:1:1.0:/dev/ttyACM0"]`) so a board
+  swapped on that port needs no catalog change; the serial is then a property of
+  whatever is attached. `/status` reports each USB component's live `port`,
+  `serial` and `device_path` (read from sysfs at query time; `hitl status` prints a
+  `board …` line), and an env value containing `{usb_serial}` is filled from the
+  attached board at reservation start (e.g. `"HITL_ADAPTER_SERIAL": "{usb_serial}"`).
+  Where a test needs one exact board (calibrated, modified), add
+  `"match_serial": "<serial>"`: the reservation fails, naming both serials, if
+  another board (or none) is attached; `/status` marks it `serial_pinned`.
 - **`pin_only`** keeps scarce/fragile units (e.g. the one network device) out of
   bare "any unit" / capability-only requests; reach them with `--unit`/`--type`.
 - **`discovery`** layers runtime-detected units on top of the static catalog: USB
