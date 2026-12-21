@@ -342,6 +342,11 @@ func main() {
 	} else if dcfg != nil {
 		dcfg.Host = host
 		mon := discovery.NewMonitor(*dcfg, typeCapsFn(cat), enrichFn(res.Registry))
+		// Scan once BEFORE serving: the poll loop's first scan only comes one interval
+		// later, and until then a restarted daemon answers /status with no discovered
+		// units and rejects a pinned reserve as "unknown unit" — every client that hit
+		// that window (a redeploy mid-CI) failed as if the rig had lost its boards.
+		initialDiscovery(ctx, mon, mgr)
 		go mon.Run(ctx, mgr)
 		log.Printf("discovery: enabled (glob=%s type=%s)", dcfg.Glob, dcfg.Type)
 	}
@@ -927,4 +932,22 @@ func domainDefaults(flagVal string, catalogDefaults []string) []string {
 		}
 	}
 	return out
+}
+
+// unitScanner is the part of discovery.Monitor the initial scan needs.
+type unitScanner interface {
+	Scan() ([]runner.Unit, error)
+}
+
+// initialDiscovery runs one discovery scan synchronously and syncs its units, so the
+// daemon starts serving with its boards already listed. A failed scan is logged and
+// left to the poll loop.
+func initialDiscovery(ctx context.Context, sc unitScanner, s discovery.Syncer) {
+	units, err := sc.Scan()
+	if err != nil {
+		log.Printf("discover: initial scan: %v (the poll loop retries)", err)
+		return
+	}
+	added, _ := s.SyncUnits(ctx, units)
+	log.Printf("discover: initial scan attached %d unit(s) before serving", len(added))
 }
