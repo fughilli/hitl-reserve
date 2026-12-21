@@ -146,11 +146,22 @@ func (m *Manager) loadQueue() {
 		switch r.State {
 		case api.StateQueued:
 		case api.StateActive:
-			if len(unitsOf(&r)) == 0 || len(it.UnitSpecs) != len(unitsOf(&r)) {
+			if len(unitsOf(&r)) == 0 {
 				dropped++
-				log.Printf("persist: id=%s owner=%q was active on %v but has no unit specs (older daemon); dropping it",
-					r.ID, r.Owner, unitsOf(&r))
 				continue
+			}
+			if len(it.UnitSpecs) != len(unitsOf(&r)) {
+				// Written by a daemon that predates unit specs (the first deploy of
+				// this one): adopt by name/type now; SyncUnits completes the spec
+				// once discovery lists the unit (partialSpec).
+				it.UnitSpecs = m.unitSpecsLocked(&r)
+				for i, spec := range it.UnitSpecs {
+					if len(spec.Components) == 0 {
+						m.partialSpec[envID(r.ID, i)] = spec.Name
+					}
+				}
+				log.Printf("persist: id=%s owner=%q active on %v from an older daemon (no unit specs); adopting by name",
+					r.ID, r.Owner, unitsOf(&r))
 			}
 		default:
 			continue
@@ -287,6 +298,7 @@ func (m *Manager) adoptOrCleanup(ctx context.Context) error {
 			log.Printf("adopt: id=%s owner=%q units=%v NOT re-adopted: %v; releasing it", id, r.Owner, unitsOf(r), why)
 			for i := range specs {
 				_ = m.run.Stop(ctx, envID(id, i))
+				delete(m.partialSpec, envID(id, i))
 			}
 			m.capOnHoldEndLocked(r, OutcomeExpired)
 			m.removeLocked(id)
@@ -301,4 +313,34 @@ func (m *Manager) adoptOrCleanup(ctx context.Context) error {
 	}
 	m.mu.Unlock()
 	return ad.CleanupExcept(ctx, keep)
+}
+
+// resumePartialLocked re-adopts, with the full spec, any environment that was
+// adopted by name only (a reservation persisted by an older daemon) once its unit
+// is listed (SyncUnits), so runner-side helpers that need the unit's devices (the
+// podman raw-USB refresher) resume.
+func (m *Manager) resumePartialLocked(ctx context.Context) {
+	if len(m.partialSpec) == 0 {
+		return
+	}
+	ad, ok := m.run.(runner.Adopter)
+	if !ok {
+		return
+	}
+	byName := map[string]runner.Unit{}
+	for _, u := range m.units {
+		byName[u.Name] = u
+	}
+	for env, name := range m.partialSpec {
+		u, ok := byName[name]
+		if !ok || len(u.Components) == 0 {
+			continue
+		}
+		if err := ad.Adopt(ctx, env, u); err != nil {
+			log.Printf("adopt: %s on %s: full-spec resume failed: %v", env, name, err)
+		} else {
+			log.Printf("adopt: %s on %s: resumed with the full unit spec", env, name)
+		}
+		delete(m.partialSpec, env)
+	}
 }

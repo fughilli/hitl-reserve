@@ -81,6 +81,9 @@ type Manager struct {
 	// adopting holds active reservations restored from queue.json whose
 	// environments Recover has not yet checked (see persist.go).
 	adopting map[string][]runner.Unit
+	// partialSpec: env id -> unit name of environments adopted without a full unit
+	// spec (persisted by an older daemon); completed in SyncUnits.
+	partialSpec map[string]string
 	// lastAdopted / lastDropped are what the last Recover re-adopted or dropped.
 	cAdopted, cAdoptDropped uint64
 
@@ -232,7 +235,7 @@ func New(host string, lease time.Duration, run runner.Runner, opts ...Option) *M
 		now:          time.Now, aging: map[string]time.Duration{}, defaultHold: DefaultHold,
 		holdEst: map[string]time.Duration{}, progress: map[string]time.Time{},
 		lastPos: map[string]int{}, capsAlias: map[string]string{}, capa: newCapacity(),
-		adopting: map[string][]runner.Unit{},
+		adopting: map[string][]runner.Unit{}, partialSpec: map[string]string{},
 	}
 	for k, v := range DefaultAging {
 		m.aging[k] = v
@@ -313,6 +316,7 @@ func newID() string {
 func (m *Manager) Recover(ctx context.Context) error {
 	err := m.adoptOrCleanup(ctx)
 	m.mu.Lock()
+	m.resumePartialLocked(ctx)
 	m.reconcileLocked(ctx)
 	m.mu.Unlock()
 	return err
@@ -603,6 +607,7 @@ func (m *Manager) SyncUnits(ctx context.Context, units []runner.Unit) (added, re
 	}
 	m.units = kept
 	m.syncAvailLocked()
+	m.resumePartialLocked(ctx)
 	for _, name := range added {
 		m.markUnitProgressLocked(name)
 	}

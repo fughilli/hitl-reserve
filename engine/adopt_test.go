@@ -183,3 +183,60 @@ func mustGet(t *testing.T, m *Manager, id string) *api.Reservation {
 	}
 	return r
 }
+
+// specRunner records the unit spec each Adopt saw.
+type specRunner struct {
+	*adoptRunner
+	specs map[string][]runner.Unit
+}
+
+func (s *specRunner) Adopt(ctx context.Context, id string, u runner.Unit) error {
+	s.specs[id] = append(s.specs[id], u)
+	return s.adoptRunner.Adopt(ctx, id, u)
+}
+
+// The first deploy of this daemon reads a queue.json written by the previous one,
+// whose actives carry no unit specs. They must still be re-adopted (not dropped and
+// torn down), and the full spec reaches the runner once discovery lists the unit.
+func TestLegacyActivesWithoutSpecsAreAdopted(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	legacy := `{"version":1,"items":[
+ {"reservation":{"id":"old1","owner":"ci","state":"active","unit":"c6-disc","unit_type":"esp32c6","created_at":"2026-12-21T07:00:00Z","started_at":"2026-12-21T07:01:00Z","endpoint":{"host":"h","port":2222,"user":"agent"}},
+  "ssh_public_key":"k","members":[{"type":"esp32c6"}]},
+ {"reservation":{"id":"q1","owner":"w","state":"queued","created_at":"2026-12-21T07:02:00Z"},"ssh_public_key":"k","members":[{"type":"esp32c6"}]}]}`
+	if err := writeFileAtomic(dir+"/"+queueFile, []byte(legacy)); err != nil {
+		t.Fatal(err)
+	}
+	live := map[string]string{"old1": "c6-disc"}
+	sr := &specRunner{adoptRunner: newAdoptRunner(live), specs: map[string][]runner.Unit{}}
+	// Discovered boards aren't listed yet at startup.
+	m := New("h", time.Minute, sr, WithStateDir(dir), WithMaxConcurrentPerClass(map[string]int{"esp32c6": 1}))
+	if err := m.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	g := mustGet(t, m, "old1")
+	if g.State != api.StateActive || g.Unit != "c6-disc" || g.Endpoint == nil || g.Endpoint.Port != 2222 {
+		t.Fatalf("legacy active not adopted: %+v", g)
+	}
+	if _, ok := live["old1"]; !ok || len(sr.cleanedUp) != 0 {
+		t.Fatalf("its container must survive: live=%v cleaned=%v", live, sr.cleanedUp)
+	}
+	if len(sr.specs["old1"]) != 1 || len(sr.specs["old1"][0].Components) != 0 {
+		t.Fatalf("first adopt is by name only: %+v", sr.specs["old1"])
+	}
+	// Discovery lists the board with its devices: the runner gets the full spec once.
+	full := runner.Unit{Name: "c6-disc", Type: "esp32c6", Components: []runner.Component{{Name: "c6-disc", Devices: []string{"/dev/ttyACM0"}}}}
+	m.SyncUnits(ctx, []runner.Unit{full, {Name: "c6-other", Type: "esp32c6"}})
+	if n := len(sr.specs["old1"]); n != 2 || len(sr.specs["old1"][1].Components) != 1 {
+		t.Fatalf("full-spec resume: %+v", sr.specs["old1"])
+	}
+	m.SyncUnits(ctx, []runner.Unit{full, {Name: "c6-other", Type: "esp32c6"}})
+	if len(sr.specs["old1"]) != 2 {
+		t.Fatal("resume happens once")
+	}
+	// The class cap counts the adopted unit: the waiter stays queued on the free board.
+	if mustGet(t, m, "q1").State != api.StateQueued {
+		t.Fatal("esp32c6 cap 1 is held by the adopted legacy active")
+	}
+}
