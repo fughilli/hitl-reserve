@@ -598,6 +598,10 @@ func (m *Manager) SyncUnits(ctx context.Context, units []runner.Unit) (added, re
 }
 
 // Status returns the host overview: every unit with its holder, plus a summary.
+// BoardProbe reads a component's attached board for Status (live sysfs); a
+// package var so tests can stand in boards.
+var BoardProbe = runner.ProbeBoard
+
 func (m *Manager) Status() api.Status {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -656,9 +660,15 @@ func (m *Manager) Status() api.Status {
 			us.BlockedBy = blockedBy(u, held)
 		}
 		for _, c := range u.Components {
-			us.Components = append(us.Components, api.ComponentStatus{
+			cs := api.ComponentStatus{
 				Name: c.Name, Type: c.Type, Kind: c.Kind, Capabilities: c.Capabilities,
-			})
+				MatchSerial: c.MatchSerial, SerialPinned: c.MatchSerial != "",
+			}
+			if b, ok := BoardProbe(c); ok || b.DevicePath != "" {
+				cs.DevicePath, cs.Port, cs.Serial = b.DevicePath, b.Port, b.Serial
+			}
+			us.SerialPinned = us.SerialPinned || cs.SerialPinned
+			us.Components = append(us.Components, cs)
 		}
 		if us.Active == nil && us.BlockedBy == "" {
 			s.FreeUnits++

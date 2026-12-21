@@ -159,3 +159,26 @@ func hasCap(caps []string, want string) bool {
 	}
 	return false
 }
+
+func TestResolveMatchSerial(t *testing.T) {
+	js := `{"resource_types":{"t":{"kind":"usb"}},
+	  "components":[
+	    {"name":"port","type":"t","devices":["/dev/serial/by-path/pci-0000:76:00.4-usb-0:1:1.0:/dev/ttyACM0"],"env":{"HITL_ADAPTER_SERIAL":"{usb_serial}"}},
+	    {"name":"pinned","type":"t","devices":["/dev/serial/by-path/pci-0000:75:00.3-usb-0:3:1.0:/dev/ttyACM0"],"match_serial":"58:E6:C5:F9:83:C8"}],
+	  "units":[{"name":"a","components":["port"]},{"name":"b","components":["pinned"]}]}`
+	c, err := Parse([]byte(js))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := c.Resolve(factories())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, u := range r.Units {
+		got[u.Name] = u.Components[0].MatchSerial
+	}
+	if got["a"] != "" || got["b"] != "58:E6:C5:F9:83:C8" {
+		t.Fatalf("match_serial resolved as %v", got)
+	}
+}

@@ -1,4 +1,4 @@
-load("@rules_go//go:def.bzl", "go_binary", "go_library")
+load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
 
 go_library(
     name = "hitl_lib",
@@ -15,4 +15,11 @@ go_binary(
     name = "hitl",
     embed = [":hitl_lib"],
     visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "hitl_test",
+    srcs = ["boardlines_test.go"],
+    embed = [":hitl_lib"],
+    deps = ["//api"],
 )

@@ -163,7 +163,11 @@ func (p *PodmanRunner) Start(ctx context.Context, id, owner, sshKey string, unit
 	names := make([]string, 0, len(unit.Components))
 	for _, c := range unit.Components {
 		names = append(names, c.Name)
-		for k, v := range c.Env {
+		cenv, err := componentEnv(c, probeBoard)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range cenv {
 			env[k] = v
 		}
 		if c.Address != "" {

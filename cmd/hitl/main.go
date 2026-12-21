@@ -280,6 +280,9 @@ func cmdStatus(args []string) error {
 			if len(u.Domains) > 0 {
 				fmt.Printf("      domains: %s\n", strings.Join(u.Domains, ", "))
 			}
+			for _, line := range boardLines(u) {
+				fmt.Printf("      %s\n", line)
+			}
 		}
 		if len(st.ScarceCaps) > 0 {
 			fmt.Printf("  [scarce caps] %s\n", strings.Join(st.ScarceCaps, ", "))
@@ -292,6 +295,31 @@ func cmdStatus(args []string) error {
 		}
 	}
 	return nil
+}
+
+// boardLines describes the board attached at each USB component of u (read live
+// by the daemon): "board <component>: serial <S> port <P> [pinned to <M>]".
+func boardLines(u api.UnitStatus) []string {
+	var out []string
+	for _, c := range u.Components {
+		if c.Port == "" && c.Serial == "" && !c.SerialPinned {
+			continue
+		}
+		serial := c.Serial
+		if serial == "" {
+			serial = "-"
+		}
+		port := c.Port
+		if port == "" {
+			port = "(nothing attached)"
+		}
+		line := fmt.Sprintf("board %s: serial %s port %s", c.Name, serial, port)
+		if c.SerialPinned {
+			line += " pinned to " + c.MatchSerial
+		}
+		out = append(out, line)
+	}
+	return out
 }
 
 // --- queue ----------------------------------------------------------------
