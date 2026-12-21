@@ -69,6 +69,11 @@ type PodmanConfig struct {
 	// environments; the new daemon re-adopts them (Adopt). Empty = conmon stays in
 	// the caller's cgroup (fine when the daemon isn't a systemd service).
 	SystemdRun string
+	// Iptables is the iptables binary used to clear stale netavark port forwards
+	// before an environment publishes its unit's port (see purgeStaleForwards).
+	// Empty = "iptables" on PATH, else /run/current-system/sw/bin/iptables (NixOS);
+	// "none" disables the check.
+	Iptables string
 }
 
 // PodmanRunner implements Runner by shelling out to podman.
@@ -91,6 +96,9 @@ func NewPodman(cfg PodmanConfig) *PodmanRunner {
 	if cfg.AddressEnv == "" {
 		cfg.AddressEnv = "HITL_ADDRESS"
 	}
+	if cfg.Iptables == "" {
+		cfg.Iptables = findIptables()
+	}
 	return &PodmanRunner{cfg: cfg, usbSync: map[string]func(){}}
 }
 
@@ -108,7 +116,15 @@ func (p *PodmanRunner) podman(ctx context.Context, args ...string) (string, erro
 
 func (p *PodmanRunner) Start(ctx context.Context, id, owner, sshKey string, unit Unit) (*api.Endpoint, error) {
 	name := containerName(id)
-	_, _ = p.podman(ctx, "rm", "-f", name) // clear any stale container with this name
+	// The container lifecycle (rm, run) runs to completion even if ctx is cancelled
+	// — the daemon's ctx is cancelled by SIGTERM on every redeploy. Killing podman
+	// mid-run leaks its netavark port forward (see lifecycleCtx).
+	lctx, cancel := lifecycleCtx(ctx)
+	defer cancel()
+	_, _ = p.podman(lctx, "rm", "-f", name) // clear any stale container with this name
+	if !p.cfg.NetHost {
+		p.purgeStaleForwards(lctx, unit.SSHPort)
+	}
 
 	// Write the holder's authorized_keys to a per-reservation file and mount it.
 	keyDir := filepath.Join(p.cfg.StateDir, id)
@@ -228,7 +244,7 @@ func (p *PodmanRunner) Start(ctx context.Context, id, owner, sshKey string, unit
 	}
 	args = append(args, p.cfg.Image)
 
-	if out, err := p.podmanRun(ctx, id, args); err != nil {
+	if out, err := p.podmanRun(lctx, id, args); err != nil {
 		return nil, fmt.Errorf("start: %w (%s)", err, out)
 	}
 	// The catalog's tty names (and the host by-id symlinks) as symlinks to the host
@@ -365,7 +381,9 @@ func (p *PodmanRunner) stopUSBSync(id string) {
 func (p *PodmanRunner) Stop(ctx context.Context, id string) error {
 	p.stopUSBSync(id)
 	name := containerName(id)
-	_, err := p.podman(ctx, "rm", "-f", "-t", "5", name)
+	lctx, cancel := lifecycleCtx(ctx)
+	defer cancel()
+	_, err := p.podman(lctx, "rm", "-f", "-t", "5", name)
 	_ = os.RemoveAll(filepath.Join(p.cfg.StateDir, id))
 	if err != nil && !strings.Contains(err.Error(), "no such container") {
 		return err
@@ -388,6 +406,27 @@ func (p *PodmanRunner) podmanRun(ctx context.Context, id string, args []string) 
 		return string(out), fmt.Errorf("systemd-run podman %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
 	return string(out), nil
+}
+
+// lifecycleTimeout bounds one podman lifecycle call (rm, run) once it is detached
+// from its caller's cancellation.
+const lifecycleTimeout = 3 * time.Minute
+
+// lifecycleCtx returns a context for a podman call that creates or removes a
+// container: it keeps ctx's values but NOT its cancellation, bounded by
+// lifecycleTimeout instead.
+//
+// Why: the daemon's root ctx is cancelled by SIGTERM, i.e. on every redeploy, and
+// exec.CommandContext SIGKILLs the child on cancel. A `podman run -p PORT:22`
+// killed after netavark installed the port forward but before podman recorded the
+// container's network state leaves the forward behind: `podman rm` of the half
+// made container cannot tear it down. The orphan DNAT rule (to a dead IP) sits
+// ahead of every later container's rule for the same unit port, so every later
+// reservation on that unit is handed an endpoint whose ssh times out (hitl-rig-1
+// :2223, 2026-12-21 21:20Z onward). Letting podman finish instead leaves either a
+// running container the persisted state re-adopts, or one Recover removes cleanly.
+func lifecycleCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), lifecycleTimeout)
 }
 
 // scopeName is the transient scope an environment's conmon runs in.

@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "boardid.go",
         "darwin.go",
+        "netfwd.go",
         "podman.go",
         "runner.go",
         "ttyname.go",
@@ -22,6 +23,7 @@ go_test(
         "adopt_test.go",
         "boardid_test.go",
         "darwin_test.go",
+        "netfwd_test.go",
         "podman_test.go",
         "ttyname_test.go",
         "usblocation_test.go",
