@@ -26,5 +26,6 @@ go_test(
         "ttyname_test.go",
         "usblocation_test.go",
     ],
+    data = glob(["testdata/**"]),
     embed = [":runner"],
 )

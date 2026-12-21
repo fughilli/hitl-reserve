@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -88,5 +89,31 @@ func TestDarwinUSBLocationEnvAndPin(t *testing.T) {
 	_, err = d.Start(context.Background(), "r1", "o", "ssh-ed25519 AAAA k", Unit{Name: "u", Components: []Component{c}})
 	if err == nil || !strings.Contains(err.Error(), "AA:BB:CC:DD:EE:FF") {
 		t.Errorf("mismatched pin should fail Start naming the pin, got %v", err)
+	}
+}
+
+// A real `ioreg -p IOUSB -l -w0` from hitl-rig-mac-2 (macOS, 2026-12-21): every
+// bench C6 is found at its port with its serial.
+func TestParseIORegRealMac(t *testing.T) {
+	raw, err := os.ReadFile("testdata/ioreg-mac-2.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, d := range parseIOReg(raw) {
+		if d.serial != "" {
+			got[FormatLocation(d.location)] = d.serial
+		}
+	}
+	for loc, ser := range map[string]string{
+		"0x03110000": "98:88:E0:71:1B:88",
+		"0x03120000": "98:88:E0:71:4F:54",
+		"0x03131000": "98:88:E0:71:3C:DC",
+		"0x03134000": "98:88:E0:71:0B:E0",
+		"0x03140000": "98:88:E0:71:5F:C8",
+	} {
+		if got[loc] != ser {
+			t.Errorf("%s: got %q, want %s", loc, got[loc], ser)
+		}
 	}
 }
