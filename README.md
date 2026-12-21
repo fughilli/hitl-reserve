@@ -55,6 +55,7 @@ Extracted from [`fughilli/splanc`](https://github.com/fughilli/splanc)'s
 | [`discovery`](discovery/discovery.go) | Optional live USB auto-discovery of boards. |
 | [`wifi`](wifi/wifi.go) | AP per-station stats (`iw station dump`) scoped to a reservation's stations. |
 | [`pool`](pool/pool.go) | Client-side multi-host selection ($HITL_HOSTS). |
+| [`autocap`](autocap/autocap.go) | Advisory automatic concurrency cap: suggests a host cap from measured rig health (USB over-current, board dropouts, memory, CPU, AP airtime), shown in `GET /limits` `suggested` and `hitl_limit_suggested_*`, never applied. |
 | [`metrics`](metrics/metrics.go) | Prometheus text exposition (stdlib). See [observability](observability/). |
 | [`cmd/hitl-reserved`](cmd/hitl-reserved/main.go) | The reservation daemon. |
 | [`cmd/hitl`](cmd/hitl/main.go) | The client CLI. |
@@ -172,6 +173,31 @@ curl -X PUT -H "Authorization: Bearer $(cat /var/lib/hitl/admin-token)" \
   the flag defaults and live usage (active units per class, queued per class).
   `/metrics` has `hitl_limit_max_concurrent`, `hitl_limit_class{unit_type}` and
   `hitl_active_units_class{unit_type}`.
+
+### Suggested cap (advisory)
+
+With `--autocap=advisory` (the default; `off` disables it) the daemon samples
+the host once a minute and computes a **suggested** host cap from measured rig
+health ([`autocap`](autocap/autocap.go)). It never applies it: the live cap only
+changes through `PUT /admin/limits`.
+
+- Evidence is kept per concurrency level (active units), decayed with a 72 h
+  half-life and kept across restarts in `<state-dir>/autocap.json`.
+- Deciding signals: USB over-current minutes (`over_current_count` in sysfs), held
+  boards dropping off the bus, MemAvailable under 10 %, load over 1.5 per CPU, and
+  the AP's tx-failed share (`--wifi-iface`). Holder-lost (holds ended by lease
+  expiry) is shown but report-only: it tracks CI cancellations, not rig load.
+- target = min(units, first stressed level - 1, max(live cap, highest healthy
+  level + 1)). The suggestion steps one level at a time toward the target once
+  it has held 30 min.
+- `GET /limits` and `/status.limits` carry `suggested` (number, target, reasons,
+  per-signal and per-level evidence). `/metrics` has
+  `hitl_limit_suggested_max_concurrent`, `hitl_limit_suggested_target`,
+  `hitl_limit_suggest_signal_{stress,ceiling}{signal,status}`,
+  `hitl_limit_suggest_level_busy_hours{active}`,
+  `hitl_limit_suggest_cap_bound_ratio`, and the raw counters
+  `hitl_usb_overcurrent_total`, `hitl_busy_dropouts_total`,
+  `hitl_hold_ends_total` and `hitl_holds_lost_total`.
 
 The admin API needs the host's bearer token. `--admin-token-file` defaults to
 `<state-dir>/admin-token`; the daemon creates it (0600, random) on first start, so

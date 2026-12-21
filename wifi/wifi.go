@@ -222,6 +222,16 @@ func (s *Stations) Report(ctx context.Context, id, unit string, addresses []stri
 	return rep, nil
 }
 
+// All returns every station on the AP right now (no reservation scoping): the
+// concurrency advisor reads the AP's aggregate transmit failures from it.
+func (s *Stations) All(ctx context.Context) ([]Station, error) {
+	out, err := s.dump(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return ParseStationDump(out), nil
+}
+
 // resolve turns a component address (host, ip, or either with :port) into IPs.
 func (s *Stations) resolve(addr string) []string {
 	addr = strings.TrimSpace(addr)

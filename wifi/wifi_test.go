@@ -185,3 +185,13 @@ func TestReportMissing(t *testing.T) {
 		t.Fatalf("want 10.42.0.19 missing, got %+v", rep)
 	}
 }
+
+// All lists every associated station, unscoped (the concurrency advisor's view).
+func TestAllStations(t *testing.T) {
+	f := newFixture(t)
+	all, err := f.st.All(context.Background())
+	must(t, err)
+	if len(all) != 3 || all[0].MAC != "02:0c:6a:aa:bb:01" {
+		t.Fatalf("all: %+v", all)
+	}
+}
