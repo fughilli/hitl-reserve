@@ -156,6 +156,7 @@ func main() {
 	hostname, _ := os.Hostname()
 
 	catalogPath := flag.String("catalog", "", "path to the catalog JSON (required)")
+	checkCatalog := flag.Bool("check-catalog", false, "validate --catalog (parse, resolve, discovery config) and exit 0/1 without serving; run it with the daemon binary about to be deployed, before switching")
 	addr := flag.String("addr", ":8087", "listen address (bind to a trusted interface in prod)")
 	hostFlag := flag.String("host", "", "address holders use to reach this machine (default: catalog host or hostname)")
 	workspace := flag.String("workspace", "", "override the catalog workspace label (repo/fleet grouping)")
@@ -212,6 +213,13 @@ func main() {
 	res, err := cat.Resolve(factories)
 	if err != nil {
 		log.Fatalf("catalog resolve: %v", err)
+	}
+	if *checkCatalog {
+		if err := checkResolved(res); err != nil {
+			log.Fatalf("catalog check: %v", err)
+		}
+		fmt.Printf("catalog ok: %s (%d units)\n", *catalogPath, len(res.Units))
+		return
 	}
 
 	host := *hostFlag
@@ -950,4 +958,11 @@ func initialDiscovery(ctx context.Context, sc unitScanner, s discovery.Syncer) {
 	}
 	added, _ := s.SyncUnits(ctx, units)
 	log.Printf("discover: initial scan attached %d unit(s) before serving", len(added))
+}
+
+// checkResolved covers what the daemon validates after Resolve, before serving:
+// today the discovery config.
+func checkResolved(res *catalog.Resolved) error {
+	_, err := discovery.ParseConfig(res.Discovery)
+	return err
 }
