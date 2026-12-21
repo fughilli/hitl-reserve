@@ -37,6 +37,7 @@ go_test(
     srcs = [
         "admin_test.go",
         "domains_flag_test.go",
+        "initial_discovery_test.go",
         "maintenance_test.go",
         "queue_test.go",
         "schedule_metrics_test.go",
