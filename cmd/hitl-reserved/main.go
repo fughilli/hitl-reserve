@@ -193,6 +193,7 @@ func main() {
 	scheduleLogEvery := flag.Duration("schedule-log-interval", 30*time.Second, "interval for --schedule-log")
 	defaultDomains := flag.String("default-domains", "", "comma-separated colocation domains for units that declare none (overrides the catalog's default_domains; {host} expands to the host name), e.g. ap:{host}")
 	adminTokenFile := flag.String("admin-token-file", "", "bearer token for the admin API (PUT/DELETE /admin/limits); created with a random token when absent. Default <state-dir>/admin-token; \"none\" disables the admin API.")
+	iptablesBin := flag.String("iptables", "", "iptables binary used to clear a stale netavark port forward (a podman killed mid-run) before an environment publishes its unit's ssh port. Empty = PATH, then /run/current-system/sw/bin/iptables; \"none\" disables.")
 	systemdRun := flag.String("systemd-run", "", "systemd-run binary: start each podman environment in its own transient scope (hitl-env-<id>.scope) so a daemon restart/redeploy leaves running reservations alone and the new daemon re-adopts them. Empty = no scopes.")
 	autocapMode := flag.String("autocap", autocap.ModeAdvisory, `automatic concurrency cap from measured rig health (package autocap): "advisory" computes a suggested host cap once a minute and shows it in GET /limits ("suggested"), /status and /metrics (hitl_limit_suggested_*) without ever applying it; "off" disables it`)
 	autocapEvery := flag.Duration("autocap-interval", time.Minute, "how often the concurrency advisor samples the host (--autocap)")
@@ -284,6 +285,7 @@ func main() {
 			ExtraEnv:   map[string]string{"HITL_BROKER_URL": *brokerURL},
 			Mounts:     mounts,
 			SystemdRun: *systemdRun,
+			Iptables:   *iptablesBin,
 		})
 	default:
 		log.Fatalf("unknown --runner %q (want podman|darwin|auto)", *runnerKind)
