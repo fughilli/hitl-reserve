@@ -86,7 +86,11 @@ func (d *DarwinRunner) Start(ctx context.Context, id, owner, sshKey string, unit
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("mkdir state: %w", err)
 	}
-	line := authLine(sshKey, d.unitEnv(unit))
+	env, err := d.unitEnv(unit)
+	if err != nil {
+		return nil, err
+	}
+	line := authLine(sshKey, env)
 	if err := os.WriteFile(filepath.Join(dir, "authline"), []byte(line+"\n"), 0o600); err != nil {
 		return nil, fmt.Errorf("write authline: %w", err)
 	}
@@ -146,7 +150,11 @@ func (d *DarwinRunner) CleanupExcept(ctx context.Context, keep map[string]bool) 
 // Address (as HITL_ADDRESS_<NAME>, plus AddressEnv when there's exactly one
 // network component), then unit-level Env (unit keys win on conflict), plus the
 // HITL_UNIT / HITL_UNIT_TYPE / HITL_SSH_USER markers.
-func (d *DarwinRunner) unitEnv(unit Unit) map[string]string {
+//
+// Component env goes through componentEnv, like podman's: {usb_serial} is filled
+// from the board at the component's USBLocation, and a match_serial pin that the
+// attached board doesn't satisfy fails the reservation.
+func (d *DarwinRunner) unitEnv(unit Unit) (map[string]string, error) {
 	env := map[string]string{}
 	for k, v := range d.cfg.ExtraEnv {
 		env[k] = v
@@ -158,7 +166,11 @@ func (d *DarwinRunner) unitEnv(unit Unit) map[string]string {
 	}
 	var addresses []string
 	for _, c := range unit.Components {
-		for k, v := range c.Env {
+		cenv, err := componentEnv(c, probeBoard)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range cenv {
 			env[k] = v
 		}
 		if c.Address != "" {
@@ -173,7 +185,7 @@ func (d *DarwinRunner) unitEnv(unit Unit) map[string]string {
 	for k, v := range unit.Env {
 		env[k] = v // unit-level env wins
 	}
-	return env
+	return env, nil
 }
 
 // rebuildAuthorizedKeys atomically rewrites StateDir/authorized_keys as the

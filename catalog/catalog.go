@@ -82,6 +82,7 @@ type ComponentSpec struct {
 	Address      string            `json:"address,omitempty"`      // network reachability
 	Capabilities []string          `json:"capabilities,omitempty"` // extras beyond the type
 	MatchSerial  string            `json:"match_serial,omitempty"` // pin ONE board's USB serial (runner.Component.MatchSerial)
+	USBLocation  string            `json:"usb_location,omitempty"` // darwin: IOKit locationID of the board's port (runner.Component.USBLocation)
 }
 
 // UnitSpec is one reservable unit.
@@ -321,6 +322,7 @@ func (c *Catalog) resolveComponent(cs ComponentSpec) (runner.Component, error) {
 		Devices:     cs.Devices,
 		Env:         cs.Env,
 		MatchSerial: cs.MatchSerial,
+		USBLocation: cs.USBLocation,
 		Address:     cs.Address,
 	}
 	capSet := map[string]bool{}

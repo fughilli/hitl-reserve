@@ -8,6 +8,7 @@ go_library(
         "podman.go",
         "runner.go",
         "ttyname.go",
+        "usblocation.go",
         "usbport.go",
     ],
     importpath = "github.com/fughilli/hitl-reserve/runner",
@@ -23,6 +24,7 @@ go_test(
         "darwin_test.go",
         "podman_test.go",
         "ttyname_test.go",
+        "usblocation_test.go",
     ],
     embed = [":runner"],
 )

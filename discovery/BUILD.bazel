@@ -10,7 +10,10 @@ go_library(
 
 go_test(
     name = "discovery_test",
-    srcs = ["discovery_test.go"],
+    srcs = [
+        "discovery_test.go",
+        "portkey_test.go",
+    ],
     embed = [":discovery"],
     deps = ["//runner"],
 )

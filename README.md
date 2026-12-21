@@ -336,6 +336,9 @@ The catalog is declarative JSON. The four hardware scenarios in one file:
   Where a test needs one exact board (calibrated, modified), add
   `"match_serial": "<serial>"`: the reservation fails, naming both serials, if
   another board (or none) is attached; `/status` marks it `serial_pinned`.
+  On macOS (darwin runner, no device passthrough) key the component by its IOKit
+  port instead: `"usb_location": "0x01120000"` (the `locationID` / `@…` suffix in
+  `ioreg -p IOUSB -l`); the serial at that location is probed the same way.
 - **`pin_only`** keeps scarce/fragile units (e.g. the one network device) out of
   bare "any unit" / capability-only requests; reach them with `--unit`/`--type`.
 - **`discovery`** layers runtime-detected units on top of the static catalog: USB
@@ -347,6 +350,12 @@ The catalog is declarative JSON. The four hardware scenarios in one file:
   `303a:1001`); key each entry by the board's USB serial (an ESP32's is its MAC),
   matched case- and separator-insensitively, e.g.
   `"chip_overrides": {"AC:27:6E:7F:18:60": {"type": "esp32c3", "name_prefix": "c3-"}}`.
+  `"key": "port"` keys discovered boards by USB port too: each maps its
+  `/dev/serial/by-path` link, and `"port_names": {"<host>": {"1-1.2": "c6-003f08"}}`
+  keeps a unit's name on its port, so a board swapped there inherits the unit (and
+  anything wired to the port). A board on an unlisted port keeps its serial-derived
+  name; `HITL_ADAPTER_SERIAL` is always the attached board's serial, and
+  `chip_overrides` stay keyed by serial.
 - **`domains`** declares colocation: which units share a physical environment (a
   rig's AP, a conducted RF matrix, a rack), as a tree of named domains with a `kind`
   and a `parent`, usually the same block in every host's catalog. A unit lists its
