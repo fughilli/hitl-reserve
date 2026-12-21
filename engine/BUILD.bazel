@@ -32,6 +32,7 @@ go_test(
         "class_cap_test.go",
         "domains_test.go",
         "engine_test.go",
+        "health_counters_test.go",
         "lease_test.go",
         "limits_test.go",
         "maintenance_test.go",

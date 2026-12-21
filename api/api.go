@@ -539,6 +539,10 @@ type Limits struct {
 	Reason        string          `json:"reason,omitempty"`
 	Defaults      *LimitsDefaults `json:"defaults,omitempty"`
 	Usage         LimitsUsage     `json:"usage"`
+	// Suggested is the automatic cap computed from rig health (advisory: shown,
+	// never applied). Omitted when the daemon runs with --autocap=off or has no
+	// sample yet.
+	Suggested *SuggestedLimits `json:"suggested,omitempty"`
 }
 
 // LimitsDefaults are the flag values (what DELETE /admin/limits returns to).
@@ -556,4 +560,44 @@ type LimitsUsage struct {
 	Queued             int            `json:"queued"`
 	// QueuedByClass counts waiters by requested unit type ("any" = no type pinned).
 	QueuedByClass map[string]int `json:"queued_by_class"`
+}
+
+// SuggestedLimits is the automatic cap the daemon computes from measured rig health
+// (GET /limits "suggested", package autocap). In Mode "advisory" it is only shown:
+// the live cap (Limits.MaxConcurrent) never changes because of it.
+type SuggestedLimits struct {
+	Mode          string `json:"mode"`           // "advisory"
+	MaxConcurrent int    `json:"max_concurrent"` // the suggested host cap, after hysteresis
+	Target        int    `json:"target"`         // where the evidence points right now
+	Live          int    `json:"live"`           // the live cap it was computed against (0 = unlimited)
+	Units         int    `json:"units"`          // units the host could serve
+	// ComputedAt is the last sample's time; ChangedAt when MaxConcurrent last moved.
+	ComputedAt time.Time `json:"computed_at"`
+	ChangedAt  time.Time `json:"changed_at,omitempty"`
+	// Reasons explain the number, one line each: the deciding reason first, then
+	// every signal's verdict.
+	Reasons []string        `json:"reasons"`
+	Signals []SuggestSignal `json:"signals"`
+	Levels  []SuggestLevel  `json:"levels"`
+	// CapBoundFrac is the share of (decayed) busy time with work queued that the cap,
+	// not the unit count, held back.
+	CapBoundFrac float64 `json:"cap_bound_frac"`
+	Samples      uint64  `json:"samples"`
+}
+
+// SuggestSignal is one health signal's verdict across concurrency levels.
+type SuggestSignal struct {
+	Name    string `json:"name"`              // usb-power, usb-dropout, holder-lost, airtime, memory, cpu
+	Status  string `json:"status"`            // ok | stress | watch (report-only, over threshold) | no-data
+	Ceiling int    `json:"ceiling,omitempty"` // the highest level this signal allows (0 = no limit)
+	Detail  string `json:"detail"`
+}
+
+// SuggestLevel is the evidence at one concurrency level (active units).
+type SuggestLevel struct {
+	Active    int      `json:"active"`
+	BusyHours float64  `json:"busy_hours"`         // decayed time spent at this level
+	Judged    bool     `json:"judged"`             // enough time to judge it
+	Stressed  []string `json:"stressed,omitempty"` // deciding signals over threshold here
+	Watch     []string `json:"watch,omitempty"`    // report-only signals over threshold here
 }

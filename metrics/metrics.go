@@ -157,6 +157,13 @@ type HostStats struct {
 	MemOK             bool
 	TempCelsius       float64
 	TempOK            bool
+	// USBOverCurrent is the sum of every USB port's over-current count since boot
+	// (see ReadOverCurrent), over USBPorts ports.
+	USBOverCurrent   uint64
+	USBPorts         int
+	USBOverCurrentOK bool
+	// CPUs is the number of logical CPUs (to read Load1 against).
+	CPUs int
 }
 
 // ReadHost gathers host stats from the standard Linux locations, tolerating a
@@ -172,6 +179,7 @@ func ReadHost() HostStats {
 	if v, ok := readTemp("/sys/class/thermal/thermal_zone0/temp"); ok {
 		h.TempCelsius, h.TempOK = v, true
 	}
+	readUSB(&h)
 	return h
 }
 

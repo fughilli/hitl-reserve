@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/fughilli/hitl-reserve/api"
+	"github.com/fughilli/hitl-reserve/autocap"
 	"github.com/fughilli/hitl-reserve/catalog"
 	"github.com/fughilli/hitl-reserve/discovery"
 	"github.com/fughilli/hitl-reserve/engine"
@@ -193,6 +194,8 @@ func main() {
 	defaultDomains := flag.String("default-domains", "", "comma-separated colocation domains for units that declare none (overrides the catalog's default_domains; {host} expands to the host name), e.g. ap:{host}")
 	adminTokenFile := flag.String("admin-token-file", "", "bearer token for the admin API (PUT/DELETE /admin/limits); created with a random token when absent. Default <state-dir>/admin-token; \"none\" disables the admin API.")
 	systemdRun := flag.String("systemd-run", "", "systemd-run binary: start each podman environment in its own transient scope (hitl-env-<id>.scope) so a daemon restart/redeploy leaves running reservations alone and the new daemon re-adopts them. Empty = no scopes.")
+	autocapMode := flag.String("autocap", autocap.ModeAdvisory, `automatic concurrency cap from measured rig health (package autocap): "advisory" computes a suggested host cap once a minute and shows it in GET /limits ("suggested"), /status and /metrics (hitl_limit_suggested_*) without ever applying it; "off" disables it`)
+	autocapEvery := flag.Duration("autocap-interval", time.Minute, "how often the concurrency advisor samples the host (--autocap)")
 	var mounts stringList
 	flag.Var(&mounts, "mount", "extra bind mount for every reservation environment, 'host[:container][:opts]' (repeatable). A host path that doesn't exist at start is skipped, so an optional host resource (e.g. a dbus socket) never breaks a rig that lacks it.")
 	flag.Parse()
@@ -387,6 +390,18 @@ func main() {
 		stations = wifi.New(*wifiIface, leases, *iwBin)
 		log.Printf("wifi: station stats enabled (iface=%s leases=%s)", *wifiIface, leases)
 	}
+	var autocapDone chan struct{}
+	switch *autocapMode {
+	case autocap.ModeOff:
+		log.Printf("autocap: off")
+	case autocap.ModeAdvisory:
+		d := newAutocapDriver(mgr, *stateDir, stations)
+		autocapDone = make(chan struct{})
+		go func() { defer close(autocapDone); d.run(ctx, *autocapEvery) }()
+		log.Printf("autocap: advisory (suggests a host cap every %s; never applies it)", *autocapEvery)
+	default:
+		log.Fatalf("unknown --autocap %q (want advisory|off)", *autocapMode)
+	}
 	srv := &http.Server{Addr: *addr, Handler: routes(ctx, mgr, res.Registry, ws, idResolver, stations, adminToken)}
 	go func() {
 		<-ctx.Done()
@@ -399,6 +414,12 @@ func main() {
 		host, ws, *addr, *image, lease, len(res.Units))
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("serve: %v", err)
+	}
+	if autocapDone != nil {
+		select { // let the advisor persist its evidence
+		case <-autocapDone:
+		case <-time.After(5 * time.Second):
+		}
 	}
 }
 
@@ -885,6 +906,8 @@ func writeMetrics(w io.Writer, snap engine.MetricsSnapshot, host metrics.HostSta
 		mw.Counter("hitl_plan_slip_seconds_count", "Grants that had a planned start.", float64(snap.Slip.Count), l()...)
 		mw.Counter("hitl_plan_early_starts_total", "Grants that started before their first planned start.", float64(snap.Slip.Early), l()...)
 	}
+
+	writeSuggestedMetrics(mw, snap, host, l)
 
 	if host.Load1OK {
 		mw.Gauge("hitl_host_load1", "Host 1-minute load average.", host.Load1, l()...)

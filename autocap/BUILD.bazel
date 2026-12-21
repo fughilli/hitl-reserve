@@ -1,0 +1,19 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "autocap",
+    srcs = ["autocap.go"],
+    importpath = "github.com/fughilli/hitl-reserve/autocap",
+    visibility = ["//visibility:public"],
+    deps = ["//api"],
+)
+
+go_test(
+    name = "autocap_test",
+    srcs = [
+        "autocap_test.go",
+        "measured_test.go",
+    ],
+    data = glob(["testdata/**"]),
+    embed = [":autocap"],
+)

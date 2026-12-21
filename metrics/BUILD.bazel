@@ -1,8 +1,17 @@
-load("@rules_go//go:def.bzl", "go_library")
+load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "metrics",
-    srcs = ["metrics.go"],
+    srcs = [
+        "metrics.go",
+        "usb.go",
+    ],
     importpath = "github.com/fughilli/hitl-reserve/metrics",
     visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "metrics_test",
+    srcs = ["usb_test.go"],
+    embed = [":metrics"],
 )

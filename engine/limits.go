@@ -213,6 +213,10 @@ func (m *Manager) limitsLocked() api.Limits {
 		t := *m.limitsSetAt
 		l.SetAt = &t
 	}
+	if m.suggested != nil {
+		sg := *m.suggested
+		l.Suggested = &sg
+	}
 	u := api.LimitsUsage{ActiveByClass: map[string]int{}, QueuedByClass: map[string]int{}}
 	typeOf := map[string]string{}
 	for _, un := range m.units {
@@ -250,4 +254,18 @@ func (m *Manager) limitsLocked() api.Limits {
 	}
 	l.Usage = u
 	return l
+}
+
+// SetSuggestedLimits publishes the concurrency advisor's latest suggestion (package
+// autocap) in Limits and Status. It is display only: the live limits, admission
+// and limits.json are untouched. nil clears it.
+func (m *Manager) SetSuggestedLimits(s *api.SuggestedLimits) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s == nil {
+		m.suggested = nil
+		return
+	}
+	cp := *s
+	m.suggested = &cp
 }

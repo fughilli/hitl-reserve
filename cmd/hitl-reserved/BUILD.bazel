@@ -4,6 +4,7 @@ go_library(
     name = "hitl-reserved_lib",
     srcs = [
         "admin.go",
+        "autocap.go",
         "main.go",
         "schedule_log.go",
         "schedule_metrics.go",
@@ -14,6 +15,7 @@ go_library(
     visibility = ["//visibility:private"],
     deps = [
         "//api",
+        "//autocap",
         "//catalog",
         "//discovery",
         "//engine",
@@ -36,6 +38,7 @@ go_test(
     name = "hitl-reserved_test",
     srcs = [
         "admin_test.go",
+        "autocap_test.go",
         "checkcatalog_test.go",
         "domains_flag_test.go",
         "initial_discovery_test.go",
@@ -50,8 +53,10 @@ go_test(
     embed = [":hitl-reserved_lib"],
     deps = [
         "//api",
+        "//autocap",
         "//engine",
         "//identity",
+        "//metrics",
         "//runner",
         "//shared",
         "//wifi",

@@ -153,6 +153,15 @@ type Manager struct {
 	cReleases      uint64
 	cLeaseExpiries uint64
 	cStartFailures uint64
+	// Health counters for the concurrency advisor (package autocap): active holds
+	// that ended, those that ended by lease expiry, and held units that went
+	// missing from a discovery scan (counted once per disappearance).
+	cHoldEnds     uint64
+	cHoldsLost    uint64
+	cBusyDropouts uint64
+	missingBusy   map[string]bool
+	// suggested is the advisor's latest output, shown in Limits (never applied).
+	suggested *api.SuggestedLimits
 }
 
 // Option configures a Manager.
@@ -236,6 +245,7 @@ func New(host string, lease time.Duration, run runner.Runner, opts ...Option) *M
 		holdEst: map[string]time.Duration{}, progress: map[string]time.Time{},
 		lastPos: map[string]int{}, capsAlias: map[string]string{}, capa: newCapacity(),
 		adopting: map[string][]runner.Unit{}, partialSpec: map[string]string{},
+		missingBusy: map[string]bool{},
 	}
 	for k, v := range DefaultAging {
 		m.aging[k] = v
@@ -488,6 +498,10 @@ func (m *Manager) Release(ctx context.Context, id, reason string) error {
 	m.cReleases++
 	log.Printf("release: id=%s class=%s reason=%q wasActive=%v", id, r.Priority, reason, wasActive)
 	if wasActive {
+		m.cHoldEnds++
+		if reason == reasonLeaseExpired {
+			m.cHoldsLost++
+		}
 		for i := range unitsOf(r) {
 			if err := m.run.Stop(ctx, envID(id, i)); err != nil {
 				log.Printf("release: stop environment %s: %v", envID(id, i), err)
@@ -594,12 +608,18 @@ func (m *Manager) SyncUnits(ctx context.Context, units []runner.Unit) (added, re
 		}
 		if m.unitBusyLocked(u.Name) {
 			kept = append(kept, u) // never tear down a live session over a discovery blip
+			if !m.missingBusy[u.Name] {
+				m.missingBusy[u.Name] = true
+				m.cBusyDropouts++
+				log.Printf("discovery: held unit %s missing from the scan (dropout)", u.Name)
+			}
 			continue
 		}
 		removed = append(removed, u.Name)
 		m.evictUnitLocked(u.Name)
 	}
 	for _, u := range units {
+		delete(m.missingBusy, u.Name)
 		if !cur[u.Name] {
 			kept = append(kept, u)
 			added = append(added, u.Name)
@@ -753,6 +773,11 @@ type MetricsSnapshot struct {
 	Releases      uint64
 	LeaseExpiries uint64
 	StartFailures uint64
+	// HoldEnds / HoldsLost / BusyDropouts feed the concurrency advisor: active holds
+	// ended, those ended by lease expiry, and held units that dropped out of discovery.
+	HoldEnds     uint64
+	HoldsLost    uint64
+	BusyDropouts uint64
 
 	// Planner (plan.go): mode and plan slip.
 	PlannerMode string
@@ -810,6 +835,9 @@ func (m *Manager) Metrics() MetricsSnapshot {
 		Releases:      m.cReleases,
 		LeaseExpiries: m.cLeaseExpiries,
 		StartFailures: m.cStartFailures,
+		HoldEnds:      m.cHoldEnds,
+		HoldsLost:     m.cHoldsLost,
+		BusyDropouts:  m.cBusyDropouts,
 		PlannerMode:   m.planCfg.Mode,
 		Slip:          m.slip,
 		Active:        actives,
