@@ -90,7 +90,7 @@ func TestDarwinRejectsEmptyKey(t *testing.T) {
 
 func TestDarwinUnitEnvPrecedenceAndAddresses(t *testing.T) {
 	d := NewDarwin(DarwinConfig{StateDir: t.TempDir(), ExtraEnv: map[string]string{"HITL_BROKER_URL": "http://x"}})
-	env := d.unitEnv(Unit{
+	env, err := d.unitEnv(Unit{
 		Name: "u", Type: "t",
 		Components: []Component{
 			{Name: "phone", Env: map[string]string{"K": "component"}},
@@ -98,6 +98,9 @@ func TestDarwinUnitEnvPrecedenceAndAddresses(t *testing.T) {
 		},
 		Env: map[string]string{"K": "unit-wins"},
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if env["K"] != "unit-wins" {
 		t.Errorf("unit-level env should win: K=%q", env["K"])
 	}

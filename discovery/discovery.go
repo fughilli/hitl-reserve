@@ -59,6 +59,46 @@ type Config struct {
 	// A matched board takes the override's Type (→ its resource-type caps) and
 	// NamePrefix in place of the discovery defaults; unmatched boards are unchanged.
 	ChipOverrides map[string]ChipOverride `json:"chip_overrides,omitempty"`
+
+	// Key selects a discovered board's identity: "serial" (default) names the unit
+	// after the board's USB serial and maps its by-id link, so a swapped board is a
+	// new unit; "port" maps the board's /dev/serial/by-path link (its physical USB
+	// port) and, where PortNames names that port, keeps the unit name on the PORT,
+	// so a board swapped on it inherits the unit (and whatever is wired to the
+	// port, e.g. an analyzer tap). HITL_ADAPTER_SERIAL is the attached board's live
+	// serial either way; ChipOverrides still key on serial.
+	Key string `json:"key,omitempty"`
+	// PortNames maps host -> USB port id (sysfs, e.g. "1-1.2") -> unit name, for
+	// Key "port". One catalog serves several hosts, hence the host level. A board
+	// on an unlisted port keeps its serial-derived name.
+	PortNames map[string]map[string]string `json:"port_names,omitempty"`
+	// Host is this daemon's host name (set by the daemon, not the catalog): selects
+	// the PortNames entry.
+	Host string `json:"-"`
+}
+
+// byPathDir is the udev by-path directory; a package var so tests can fake it.
+var byPathDir = "/dev/serial/by-path"
+
+// usbPortOf is runner.USBPort, a package var so tests can stand in sysfs.
+var usbPortOf = runner.USBPort
+
+// byPathFor returns the /dev/serial/by-path link that resolves to tty (preferring
+// the classic "-usb-" form over "-usbv2-"), or "".
+func byPathFor(tty string) string {
+	links, _ := filepath.Glob(filepath.Join(byPathDir, "*"))
+	sort.Strings(links)
+	best := ""
+	for _, l := range links {
+		r, err := filepath.EvalSymlinks(l)
+		if err != nil || r != tty {
+			continue
+		}
+		if best == "" || (strings.Contains(best, "-usbv2-") && !strings.Contains(l, "-usbv2-")) {
+			best = l
+		}
+	}
+	return best
 }
 
 // ChipOverride pins one board's resource type and/or name prefix, overriding the
@@ -126,6 +166,11 @@ func ParseConfig(raw *json.RawMessage) (*Config, error) {
 	// explicitly to auto-discover USB boards.
 	if c.NamePrefix == "" {
 		c.NamePrefix = "usb-"
+	}
+	switch c.Key {
+	case "", "serial", "port":
+	default:
+		return nil, fmt.Errorf("discovery key %q: want \"serial\" or \"port\"", c.Key)
 	}
 	if c.SSHPortBase == 0 {
 		c.SSHPortBase = 2300
@@ -517,6 +562,17 @@ func boardsFromByID(paths []string, cfg Config) []board {
 		serial := espSerialFromByID(base)
 		typ, prefix, _ := cfg.chipFor(serial)
 		name := nameFromByID(base, prefix)
+		dev := path
+		if cfg.Key == "port" {
+			if bp := byPathFor(target); bp != "" {
+				dev = bp
+			}
+			if port, err := usbPortOf(target); err == nil {
+				if pn := cfg.PortNames[cfg.Host][port]; pn != "" {
+					name = pn
+				}
+			}
+		}
 		if seenName[name] {
 			continue
 		}
@@ -524,7 +580,7 @@ func boardsFromByID(paths []string, cfg Config) []board {
 		// HITL_TTY names the board's tty in the environment. It is written as the
 		// catalog path; the podman runner rewrites it to the host kernel name the
 		// tty is exposed under (runner/ttyname.go), with /dev/ttyACM0 a symlink.
-		b := board{name: name, typ: typ, serial: serial, devices: []string{path + ":/dev/ttyACM0"},
+		b := board{name: name, typ: typ, serial: serial, devices: []string{dev + ":/dev/ttyACM0"},
 			env: map[string]string{"HITL_TTY": "/dev/ttyACM0"}}
 		if serial != "" {
 			b.env["HITL_ADAPTER_SERIAL"] = serial

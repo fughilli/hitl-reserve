@@ -43,6 +43,9 @@ func ProbeBoard(c Component) (BoardIdentity, bool) {
 	if c.Kind == "network" {
 		return BoardIdentity{}, false
 	}
+	if c.USBLocation != "" {
+		return probeUSBLocation(c.USBLocation)
+	}
 	for _, d := range c.Devices {
 		host := ttyOf(d)
 		if host == "" {
@@ -63,6 +66,17 @@ func ProbeBoard(c Component) (BoardIdentity, bool) {
 		return b, true
 	}
 	return BoardIdentity{}, false
+}
+
+// USBPort returns the physical USB port id (e.g. "1-1.2") of the usb_device that
+// owns a serial tty node (a /dev/ttyACMx or a link to one).
+func USBPort(ttyNode string) (string, error) {
+	real := ttyNode
+	if r, err := filepath.EvalSymlinks(ttyNode); err == nil {
+		real = r
+	}
+	_, id, err := resolveUSBPort(real)
+	return id, err
 }
 
 // SameSerial compares two board serials ignoring case and punctuation (a MAC may

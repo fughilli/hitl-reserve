@@ -182,3 +182,20 @@ func TestResolveMatchSerial(t *testing.T) {
 		t.Fatalf("match_serial resolved as %v", got)
 	}
 }
+
+func TestResolveUSBLocation(t *testing.T) {
+	js := `{"resource_types":{"t":{"kind":"usb"}},
+	  "components":[{"name":"c6","type":"t","usb_location":"0x01120000","env":{"HITL_ADAPTER_SERIAL":"{usb_serial}"}}],
+	  "units":[{"name":"a","components":["c6"]}]}`
+	c, err := Parse([]byte(js))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := c.Resolve(factories())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Units[0].Components[0].USBLocation; got != "0x01120000" {
+		t.Fatalf("usb_location resolved as %q", got)
+	}
+}

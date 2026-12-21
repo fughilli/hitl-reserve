@@ -681,7 +681,7 @@ func (m *Manager) Status() api.Status {
 				Name: c.Name, Type: c.Type, Kind: c.Kind, Capabilities: c.Capabilities,
 				MatchSerial: c.MatchSerial, SerialPinned: c.MatchSerial != "",
 			}
-			if b, ok := BoardProbe(c); ok || b.DevicePath != "" {
+			if b, ok := BoardProbe(c); ok || b.DevicePath != "" || b.Port != "" {
 				cs.DevicePath, cs.Port, cs.Serial = b.DevicePath, b.Port, b.Serial
 			}
 			us.SerialPinned = us.SerialPinned || cs.SerialPinned

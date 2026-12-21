@@ -340,6 +340,7 @@ func main() {
 	if dcfg, err := discovery.ParseConfig(res.Discovery); err != nil {
 		log.Fatalf("discovery: %v", err)
 	} else if dcfg != nil {
+		dcfg.Host = host
 		mon := discovery.NewMonitor(*dcfg, typeCapsFn(cat), enrichFn(res.Registry))
 		go mon.Run(ctx, mgr)
 		log.Printf("discovery: enabled (glob=%s type=%s)", dcfg.Glob, dcfg.Type)

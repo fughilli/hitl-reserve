@@ -42,6 +42,11 @@ type Component struct {
 	// unless the board attached at its device reports this USB serial. Leave it
 	// empty to key the component by its device (e.g. a USB port) alone.
 	MatchSerial string
+	// USBLocation keys a component to a physical USB port on a host with no device
+	// passthrough (the darwin runner): the IOKit locationID ("0x01120000"), as
+	// `ioreg -p IOUSB` reports it. The board at that location is probed for its
+	// serial like a by-path tty on Linux.
+	USBLocation string
 	// Address is a network component's reachable address (host or ip[:port]);
 	// injected into the environment (see PodmanConfig.AddressEnv) so the holder can
 	// dial it. Empty for USB components.
