@@ -2,7 +2,10 @@ load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
 
 go_library(
     name = "hitl_lib",
-    srcs = ["main.go"],
+    srcs = [
+        "limits.go",
+        "main.go",
+    ],
     importpath = "github.com/fughilli/hitl-reserve/cmd/hitl",
     visibility = ["//visibility:private"],
     deps = [
@@ -19,7 +22,10 @@ go_binary(
 
 go_test(
     name = "hitl_test",
-    srcs = ["boardlines_test.go"],
+    srcs = [
+        "boardlines_test.go",
+        "limits_test.go",
+    ],
     embed = [":hitl_lib"],
     deps = ["//api"],
 )

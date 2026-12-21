@@ -11,6 +11,7 @@
 //	hitl release <id> [--host URL]
 //	hitl shared  <name> [--host URL] [--unit U] [BODY|-]   # broker access (e.g. analyzer capture)
 //	hitl maintenance [--release | --status] [--host URL]   # cordon + drain the host for maintenance
+//	hitl limits  [--host URL] [--set max=6,TYPE=N | --reset]  # live concurrency limits
 package main
 
 import (
@@ -51,6 +52,8 @@ func main() {
 		err = cmdShared(os.Args[2:])
 	case "maintenance":
 		err = cmdMaintenance(os.Args[2:])
+	case "limits":
+		err = cmdLimits(os.Args[2:])
 	case "-h", "--help", "help":
 		usage()
 		return
@@ -75,6 +78,8 @@ func usage() {
   hitl release <id> [--host URL]
   hitl shared  <name> [--host URL] [--unit U] [BODY|-]
   hitl maintenance [--release | --status] [--host URL]
+  hitl limits  [--host URL] [--set max=N,TYPE=N [--replace] [--reason S] | --reset]
+               [--token T | --token-file F]   # changes need the host's admin token
 
 Host selection: --host pins one host; otherwise $HITL_HOSTS (comma/space list) is
 the pool and the best matching host is chosen automatically.

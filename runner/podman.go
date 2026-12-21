@@ -62,6 +62,13 @@ type PodmanConfig struct {
 	ExtraEnv map[string]string
 	// Mounts are extra "-v" bind mounts added to every environment.
 	Mounts []string
+	// SystemdRun, when set (the systemd-run binary), starts each environment's
+	// podman inside its own transient scope (hitl-env-<id>.scope under
+	// machine.slice), so its conmon lives outside the daemon's service cgroup. A
+	// daemon restart or redeploy then neither kills nor restarts running
+	// environments; the new daemon re-adopts them (Adopt). Empty = conmon stays in
+	// the caller's cgroup (fine when the daemon isn't a systemd service).
+	SystemdRun string
 }
 
 // PodmanRunner implements Runner by shelling out to podman.
@@ -221,7 +228,7 @@ func (p *PodmanRunner) Start(ctx context.Context, id, owner, sshKey string, unit
 	}
 	args = append(args, p.cfg.Image)
 
-	if out, err := p.podman(ctx, args...); err != nil {
+	if out, err := p.podmanRun(ctx, id, args); err != nil {
 		return nil, fmt.Errorf("start: %w (%s)", err, out)
 	}
 	// The catalog's tty names (and the host by-id symlinks) as symlinks to the host
@@ -362,6 +369,118 @@ func (p *PodmanRunner) Stop(ctx context.Context, id string) error {
 	_ = os.RemoveAll(filepath.Join(p.cfg.StateDir, id))
 	if err != nil && !strings.Contains(err.Error(), "no such container") {
 		return err
+	}
+	return nil
+}
+
+// podmanRun runs `podman run …` for reservation id, inside its own transient
+// systemd scope when SystemdRun is configured (see PodmanConfig.SystemdRun).
+func (p *PodmanRunner) podmanRun(ctx context.Context, id string, args []string) (string, error) {
+	if p.cfg.SystemdRun == "" {
+		return p.podman(ctx, args...)
+	}
+	full := append([]string{"--scope", "--quiet", "--collect", "--slice=machine.slice",
+		"--unit=" + scopeName(id), "--description=hitl reservation environment " + id,
+		"--", p.cfg.Podman}, args...)
+	cmd := exec.CommandContext(ctx, p.cfg.SystemdRun, full...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return string(out), fmt.Errorf("systemd-run podman %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return string(out), nil
+}
+
+// scopeName is the transient scope an environment's conmon runs in.
+func scopeName(id string) string { return "hitl-env-" + id }
+
+// Adopt re-attaches to an environment an earlier daemon started: the container
+// must still be running, and its raw-USB refresher (an in-process goroutine that
+// died with the old daemon) is restarted over the same private /dev/bus/usb tree.
+func (p *PodmanRunner) Adopt(ctx context.Context, id string, unit Unit) error {
+	name := containerName(id)
+	out, err := p.podman(ctx, "inspect", "--format", "{{.State.Running}} {{index .Config.Labels \"hitl.unit\"}}", name)
+	if err != nil {
+		return fmt.Errorf("container %s: %w", name, err)
+	}
+	f := strings.Fields(out)
+	if len(f) == 0 || f[0] != "true" {
+		return fmt.Errorf("container %s is not running (%s)", name, strings.TrimSpace(out))
+	}
+	if len(f) > 1 && unit.Name != "" && f[1] != unit.Name {
+		return fmt.Errorf("container %s runs unit %s, not %s", name, f[1], unit.Name)
+	}
+	destDir := filepath.Join(p.cfg.StateDir, id, "usb", "bus", "usb")
+	if _, err := os.Stat(destDir); err == nil {
+		var portDirs []string
+		for _, tty := range unitTTYs(unit) {
+			host := tty
+			if r, err := filepath.EvalSymlinks(tty); err == nil {
+				host = r
+			}
+			if portDir, _, err := resolveUSBPort(host); err == nil {
+				portDirs = append(portDirs, portDir)
+			}
+		}
+		if len(portDirs) > 0 {
+			rctx, cancel := context.WithCancel(context.Background())
+			p.mu.Lock()
+			if prev := p.usbSync[id]; prev != nil {
+				prev()
+			}
+			p.usbSync[id] = cancel
+			p.mu.Unlock()
+			go refreshUSBNodes(rctx, unit.Name, portDirs, destDir)
+		} else {
+			log.Printf("podman: adopt %s: no USB port resolves for %s now; raw-USB tree left as is", name, unit.Name)
+		}
+	}
+	return nil
+}
+
+// unitTTYs lists the host serial ttys of a unit's local (non-network) components.
+func unitTTYs(unit Unit) []string {
+	var ttys []string
+	for _, c := range unit.Components {
+		if c.Kind == "network" {
+			continue
+		}
+		for _, d := range c.Devices {
+			if d == "" {
+				continue
+			}
+			if tty := ttyOf(d); tty != "" {
+				ttys = append(ttys, tty)
+			}
+		}
+	}
+	return ttys
+}
+
+// CleanupExcept removes every labeled container whose reservation id is not in
+// keep (the re-adopted ones), e.g. one whose holder was released while the daemon
+// was down.
+func (p *PodmanRunner) CleanupExcept(ctx context.Context, keep map[string]bool) error {
+	p.mu.Lock()
+	for id, cancel := range p.usbSync {
+		if !keep[id] {
+			cancel()
+			delete(p.usbSync, id)
+		}
+	}
+	p.mu.Unlock()
+	out, err := p.podman(ctx, "ps", "-a", "--filter", "label=hitl=1", "--format", "{{.Names}}")
+	if err != nil {
+		return err
+	}
+	for _, name := range strings.Fields(out) {
+		id := strings.TrimPrefix(name, "hitl-")
+		if keep[id] {
+			continue
+		}
+		if _, err := p.podman(ctx, "rm", "-f", name); err != nil {
+			log.Printf("cleanup: %v", err)
+		}
+		_ = os.RemoveAll(filepath.Join(p.cfg.StateDir, id))
 	}
 	return nil
 }

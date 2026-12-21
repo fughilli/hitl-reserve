@@ -96,3 +96,15 @@ type Runner interface {
 	// crash) so a fresh queue starts from a clean slate.
 	Cleanup(ctx context.Context) error
 }
+
+// Adopter is implemented by a Runner whose environments outlive the daemon, so a
+// restarted daemon (a redeploy) can take back the reservations that were running
+// instead of tearing them down.
+type Adopter interface {
+	// Adopt checks that environment id (started by an earlier daemon on unit) is
+	// still running and resumes any host-side helpers it needs. A non-nil error
+	// means it is gone or unusable; the engine then releases the reservation.
+	Adopt(ctx context.Context, id string, unit Unit) error
+	// CleanupExcept removes every leftover environment whose id is not in keep.
+	CleanupExcept(ctx context.Context, keep map[string]bool) error
+}

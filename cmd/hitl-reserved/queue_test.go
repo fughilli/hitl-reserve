@@ -23,7 +23,7 @@ func newPrioTestServer(t *testing.T) (*httptest.Server, *engine.Manager) {
 		{Name: "c6-a", Type: "esp32c6"},
 		{Name: "c6-b", Type: "esp32c6", Capabilities: []string{"logic-analyzer-led-strip"}},
 	}))
-	srv := httptest.NewServer(routes(context.Background(), mgr, shared.NewRegistry(), "ws", identity.New(identity.ModeNone), nil))
+	srv := httptest.NewServer(routes(context.Background(), mgr, shared.NewRegistry(), "ws", identity.New(identity.ModeNone), nil, ""))
 	t.Cleanup(srv.Close)
 	return srv, mgr
 }

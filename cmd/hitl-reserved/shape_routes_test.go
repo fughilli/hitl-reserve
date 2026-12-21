@@ -37,7 +37,7 @@ func TestShapedReserveOverHTTP(t *testing.T) {
 		{Name: "c6-a", Type: "esp32c6"}, {Name: "c6-b", Type: "esp32c6"}, {Name: "c6-c", Type: "esp32c6"},
 	}
 	mgr := engine.New("rig", time.Hour, noopRunner{}, engine.WithUnits(units))
-	srv := httptest.NewServer(routes(context.Background(), mgr, shared.NewRegistry(), "ws", identity.New(identity.ModeNone), nil))
+	srv := httptest.NewServer(routes(context.Background(), mgr, shared.NewRegistry(), "ws", identity.New(identity.ModeNone), nil, ""))
 	defer srv.Close()
 
 	shape := func(n int) *api.Shape {
