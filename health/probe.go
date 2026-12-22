@@ -1,26 +1,25 @@
 package health
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
-	"time"
 
 	"github.com/fughilli/hitl-reserve/runner"
 )
 
 // Probe kinds, reported in api.UnitHealth.Probe.
 const (
-	ProbeADB         = "adb"          // Android phone: adb -s SERIAL get-state == device
+	ProbeADB         = "adb"          // Android phone: the adb server says SERIAL is "device"
 	ProbeIOS         = "ios"          // iPhone: its UDID is in the USB tree (darwin)
 	ProbeUSB         = "usb"          // tty board: link resolves, port + identity, tty opens
 	ProbeUSBLocation = "usb-location" // darwin board: present at its IOKit location
@@ -40,16 +39,14 @@ const (
 // drives it with fakes; NewProber fills the real ones. A probe never takes longer
 // than its context allows (the Monitor bounds each one).
 type Prober struct {
-	// ADB is the adb binary when a component's env names none ($ADB).
-	ADB string
 	// SerialOpen enables the "tty opens" part of the USB check. Opening with
 	// O_NONBLOCK|O_NOCTTY raises DTR and RTS together and closing drops them
 	// together, which never resets an Espressif USB-Serial-JTAG board (that needs
 	// RTS up with DTR down); measured on an idle board before enabling it.
 	SerialOpen bool
 
-	// Run runs a command with extra env and returns its stdout.
-	Run func(ctx context.Context, env []string, name string, args ...string) ([]byte, error)
+	// ADBState asks the adb server at addr for a device's state.
+	ADBState func(ctx context.Context, addr, serial string) (string, error)
 	// Board resolves a component's USB tty / location to the attached board.
 	Board func(runner.Component) (runner.BoardIdentity, bool)
 	// Resolve returns the real device node a host device path points at.
@@ -68,11 +65,10 @@ type Prober struct {
 }
 
 // NewProber returns a Prober wired to the real host.
-func NewProber(adb string, serialOpen bool, goos string) *Prober {
+func NewProber(serialOpen bool, goos string) *Prober {
 	return &Prober{
-		ADB:            adb,
 		SerialOpen:     serialOpen,
-		Run:            runCmd,
+		ADBState:       adbState,
 		Board:          runner.ProbeBoard,
 		Resolve:        filepath.EvalSymlinks,
 		Open:           openTTY,
@@ -139,7 +135,7 @@ func (p *Prober) Probe(ctx context.Context, c runner.Component) (string, error) 
 	return kind, err
 }
 
-// errNoTool: the check cannot run on this host (a missing binary). The component
+// errNoTool: the check cannot run on this host (no adb server). The component
 // is then unprobed, never failed: a daemon misconfiguration must not read as
 // broken hardware.
 type errNoTool struct{ msg string }
@@ -158,37 +154,94 @@ func (p *Prober) warnOnce(name, msg string) {
 	}
 }
 
+// adb asks the host's running adb server for the phone's state, over the adb
+// host protocol (host-serial:SERIAL:get-state). It never execs adb: an adb client
+// with no server starts one, and a server started by this (root) daemon would
+// hold a different adb key than the one the phones authorised, so every later
+// session would see them "unauthorized". No server reachable leaves the phone
+// unprobed (the server is host infrastructure, not the phone).
 func (p *Prober) adb(ctx context.Context, c runner.Component) error {
-	bin := c.Env[envADB]
-	if bin == "" {
-		bin = p.ADB
-	}
-	if bin == "" {
-		bin = "adb"
-	}
-	var env []string
-	if s := c.Env[envADBSocket]; s != "" {
-		env = append(env, envADBSocket+"="+s)
-	}
+	addr := adbServerAddr(c.Env[envADBSocket])
 	serial := c.Env[envAndroidSerial]
-	out, err := p.Run(ctx, env, bin, "-s", serial, "get-state")
-	state := strings.TrimSpace(string(out))
-	if errors.Is(err, exec.ErrNotFound) {
-		// The host has no adb: that is the daemon's configuration (--adb), not the
-		// phone. Never suspend a phone for it; say so loudly instead.
-		return errNoTool{fmt.Sprintf("adb binary %q not found (set --adb or the component's ADB env)", bin)}
-	}
-	if err != nil {
-		if ctx.Err() != nil {
-			return fmt.Errorf("adb -s %s get-state timed out", serial)
-		}
-		msg := strings.TrimSpace(errText(err))
-		return fmt.Errorf("adb -s %s get-state: %s", serial, msg)
-	}
-	if state != "device" {
-		return fmt.Errorf("adb -s %s get-state: %q, not device", serial, state)
+	state, err := p.ADBState(ctx, addr, serial)
+	var nt errNoTool
+	switch {
+	case errors.As(err, &nt):
+		return err
+	case err != nil && ctx.Err() != nil:
+		return fmt.Errorf("adb get-state %s timed out", serial)
+	case err != nil:
+		return fmt.Errorf("adb get-state %s: %s", serial, err)
+	case state != "device":
+		return fmt.Errorf("adb get-state %s: %q, not device", serial, state)
 	}
 	return nil
+}
+
+// adbServerAddr turns $ADB_SERVER_SOCKET ("tcp:HOST:PORT" or "tcp:PORT"; unset is
+// adb's default) into a dial address.
+func adbServerAddr(sock string) string {
+	rest, ok := strings.CutPrefix(sock, "tcp:")
+	switch {
+	case !ok || rest == "":
+		return "127.0.0.1:5037"
+	case !strings.Contains(rest, ":"):
+		return "127.0.0.1:" + rest
+	}
+	return rest
+}
+
+// adbState is the real ADBState: one host-protocol request to the adb server at
+// addr. The reply is "OKAY" + 4-hex length + state ("device", "offline",
+// "unauthorized", ...) or "FAIL" + 4-hex length + why ("device 'X' not found").
+func adbState(ctx context.Context, addr, serial string) (string, error) {
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		if ctx.Err() == nil {
+			return "", errNoTool{fmt.Sprintf("no adb server at %s (%v); not starting one", addr, err)}
+		}
+		return "", err
+	}
+	defer conn.Close()
+	if dl, ok := ctx.Deadline(); ok {
+		conn.SetDeadline(dl)
+	}
+	svc := "host-serial:" + serial + ":get-state"
+	if _, err := fmt.Fprintf(conn, "%04x%s", len(svc), svc); err != nil {
+		return "", err
+	}
+	return readADBReply(conn)
+}
+
+func readADBReply(r io.Reader) (string, error) {
+	var head [8]byte
+	n, err := io.ReadFull(r, head[:])
+	if n < 4 {
+		return "", fmt.Errorf("adb server: short reply: %v", err)
+	}
+	status := string(head[:4])
+	if n < 8 {
+		if status == "FAIL" {
+			return "", errors.New("adb server: FAIL")
+		}
+		return "", fmt.Errorf("adb server: short reply %q", head[:n])
+	}
+	size, perr := strconv.ParseUint(string(head[4:8]), 16, 16)
+	if perr != nil {
+		return "", fmt.Errorf("adb server: bad length %q", head[4:8])
+	}
+	body := make([]byte, size)
+	if _, err := io.ReadFull(r, body); err != nil {
+		return "", fmt.Errorf("adb server: short reply: %v", err)
+	}
+	switch status {
+	case "OKAY":
+		return string(body), nil
+	case "FAIL":
+		return "", errors.New(string(body))
+	}
+	return "", fmt.Errorf("adb server: unexpected reply %q", head[:4])
 }
 
 func (p *Prober) ios(c runner.Component) error {
@@ -268,21 +321,6 @@ func withPort(addr, port string) string {
 		return addr
 	}
 	return net.JoinHostPort(addr, port)
-}
-
-func errText(err error) string {
-	var ee *exec.ExitError
-	if errors.As(err, &ee) && len(bytes.TrimSpace(ee.Stderr)) > 0 {
-		return string(ee.Stderr)
-	}
-	return err.Error()
-}
-
-func runCmd(ctx context.Context, env []string, name string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Env = append(os.Environ(), env...)
-	cmd.WaitDelay = time.Second // a wedged child's pipes never hold the probe past its timeout
-	return cmd.Output()
 }
 
 // openTTY opens and closes a tty without blocking on carrier. A kernel stuck in

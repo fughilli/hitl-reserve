@@ -3,9 +3,13 @@ package health
 import (
 	"context"
 	"errors"
-	"os/exec"
+	"fmt"
+	"io"
+	"net"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fughilli/hitl-reserve/runner"
 )
@@ -26,14 +30,14 @@ type fakeHost struct {
 
 func (f *fakeHost) prober(serialOpen bool, goos string) *Prober {
 	return &Prober{
-		ADB: "adb", SerialOpen: serialOpen, GOOS: goos,
-		Run: func(_ context.Context, env []string, name string, args ...string) ([]byte, error) {
-			f.calls = append(f.calls, name+" "+strings.Join(args, " ")+" env="+strings.Join(env, ","))
-			out, ok := f.adb[args[1]]
+		SerialOpen: serialOpen, GOOS: goos,
+		ADBState: func(_ context.Context, addr, serial string) (string, error) {
+			f.calls = append(f.calls, "adb "+addr+" "+serial)
+			out, ok := f.adb[serial]
 			if !ok || out == "" {
-				return nil, errors.New("error: device 'X' not found")
+				return "", fmt.Errorf("device '%s' not found", serial)
 			}
-			return []byte(out + "\n"), nil
+			return out, nil
 		},
 		Board: func(c runner.Component) (runner.BoardIdentity, bool) {
 			key := c.USBLocation
@@ -80,13 +84,13 @@ func TestADBProbe(t *testing.T) {
 	if kind, err := p.Probe(context.Background(), phone("OK1")); kind != ProbeADB || err != nil {
 		t.Fatalf("attached phone: kind=%q err=%v", kind, err)
 	}
-	if !strings.Contains(f.calls[0], "/bin/adb -s OK1 get-state") || !strings.Contains(f.calls[0], "ADB_SERVER_SOCKET=tcp:127.0.0.1:5037") {
-		t.Errorf("adb call = %q (component ADB + socket env expected)", f.calls[0])
+	if f.calls[0] != "adb 127.0.0.1:5037 OK1" {
+		t.Errorf("adb query = %q (the component's ADB_SERVER_SOCKET expected)", f.calls[0])
 	}
 	if _, err := p.Probe(context.Background(), phone("UNAUTH")); err == nil || !strings.Contains(err.Error(), `"unauthorized", not device`) {
 		t.Errorf("unauthorized phone: err=%v", err)
 	}
-	if _, err := p.Probe(context.Background(), phone("GONE")); err == nil || !strings.Contains(err.Error(), "GONE get-state") {
+	if _, err := p.Probe(context.Background(), phone("GONE")); err == nil || !strings.Contains(err.Error(), "get-state GONE: device 'GONE' not found") {
 		t.Errorf("phone off USB: err=%v", err)
 	}
 }
@@ -188,15 +192,85 @@ func TestNetworkProbe(t *testing.T) {
 	}
 }
 
-// A host without adb never suspends its phones: the phone is unprobed (and the
-// daemon logs why), not failed.
-func TestMissingADBIsNotAFailure(t *testing.T) {
-	f := &fakeHost{}
-	p := f.prober(true, "linux")
-	p.Run = func(context.Context, []string, string, ...string) ([]byte, error) {
-		return nil, &exec.Error{Name: "adb", Err: exec.ErrNotFound}
+// A host whose adb server is not running never suspends its phones, and the probe
+// never starts a server (a root-started one would hold the wrong adb key): the
+// phone is unprobed and the daemon logs why.
+func TestNoADBServerIsNotAFailure(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if kind, err := p.Probe(context.Background(), phone("ANY")); kind != "" || err != nil {
-		t.Fatalf("missing adb: kind=%q err=%v, want unprobed", kind, err)
+	addr := ln.Addr().String()
+	ln.Close() // nothing listens there now: connection refused
+	p := &Prober{ADBState: adbState}
+	c := phone("ANY")
+	c.Env["ADB_SERVER_SOCKET"] = "tcp:" + addr
+	if kind, err := p.Probe(context.Background(), c); kind != "" || err != nil {
+		t.Fatalf("no adb server: kind=%q err=%v, want unprobed", kind, err)
+	}
+}
+
+// adbState speaks the adb host protocol to a (fake, in-process) adb server.
+func TestADBHostProtocol(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	reqs := make(chan string, 4)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			var head [4]byte
+			io.ReadFull(conn, head[:])
+			n, _ := strconv.ParseUint(string(head[:]), 16, 16)
+			body := make([]byte, n)
+			io.ReadFull(conn, body)
+			reqs <- string(body)
+			if strings.Contains(string(body), ":OK1:") {
+				conn.Write([]byte("OKAY0006device"))
+			} else {
+				msg := "device 'ZY00000GONE' not found"
+				fmt.Fprintf(conn, "FAIL%04x%s", len(msg), msg)
+			}
+			conn.Close()
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if st, err := adbState(ctx, ln.Addr().String(), "OK1"); st != "device" || err != nil {
+		t.Fatalf("OK1: %q %v", st, err)
+	}
+	if got := <-reqs; got != "host-serial:OK1:get-state" {
+		t.Errorf("request = %q", got)
+	}
+	if _, err := adbState(ctx, ln.Addr().String(), "ZY00000GONE"); err == nil || err.Error() != "device 'ZY00000GONE' not found" {
+		t.Errorf("gone: %v", err)
+	}
+}
+
+func TestADBServerAddr(t *testing.T) {
+	for in, want := range map[string]string{"": "127.0.0.1:5037", "tcp:5038": "127.0.0.1:5038",
+		"tcp:10.0.0.2:5037": "10.0.0.2:5037", "localfilesystem:/x": "127.0.0.1:5037"} {
+		if got := adbServerAddr(in); got != want {
+			t.Errorf("adbServerAddr(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestReadADBReply(t *testing.T) {
+	for _, c := range []struct{ in, st, err string }{
+		{"OKAY0006device", "device", ""}, {"OKAY000cunauthorized", "unauthorized", ""},
+		{"FAIL0004nope", "", "nope"}, {"FAIL", "", "adb server: FAIL"},
+		{"OK", "", "adb server: short reply"}, {"OKAYzzzz", "", "adb server: bad length"},
+		{"OKAY0010dev", "", "adb server: short reply"}, {"WHAT0000", "", "adb server: unexpected reply"},
+	} {
+		st, err := readADBReply(strings.NewReader(c.in))
+		if st != c.st || (c.err == "") != (err == nil) || (err != nil && !strings.HasPrefix(err.Error(), c.err)) {
+			t.Errorf("%q: %q, %v; want %q, %q", c.in, st, err, c.st, c.err)
+		}
 	}
 }
