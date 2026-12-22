@@ -305,9 +305,13 @@ func (m *Manager) planAtLocked(now time.Time, extra *api.Reservation) []plannedS
 		order = append(order, extra)
 	}
 
-	all := make([]int, len(m.units))
-	for i := range all {
-		all[i] = i
+	// A unit the health checks withhold (failing, or awaiting its post-release
+	// check) is no place to plan anything.
+	var all []int
+	for i := range m.units {
+		if !m.unitWithheldLocked(&m.units[i]) {
+			all = append(all, i)
+		}
 	}
 	for _, r := range order {
 		mbs := m.members[r.ID]

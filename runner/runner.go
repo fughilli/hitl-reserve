@@ -47,6 +47,14 @@ type Component struct {
 	// `ioreg -p IOUSB` reports it. The board at that location is probed for its
 	// serial like a by-path tty on Linux.
 	USBLocation string
+	// Probe selects the host health check for this component (package health):
+	// "" = the default for its kind (Android: adb get-state; iPhone on darwin: in
+	// the USB tree; a USB tty: device present at its port, board identity, and the
+	// tty opens; a USB location: present in the USB tree; a network component:
+	// not probed); "presence" = the passive part only (never opens the tty: for a
+	// board whose serial lines must not be touched while idle); "tcp" = probe a
+	// network component by a TCP connect to its address; "off" = never probed.
+	Probe string
 	// Address is a network component's reachable address (host or ip[:port]);
 	// injected into the environment (see PodmanConfig.AddressEnv) so the holder can
 	// dial it. Empty for USB components.

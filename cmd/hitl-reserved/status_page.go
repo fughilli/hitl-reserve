@@ -29,6 +29,7 @@ type overviewView struct {
 	Units     []api.UnitStatus
 	FreeUnits int
 	Queue     int
+	Suspended []string
 }
 
 // humanizeDuration renders a duration compactly (e.g. "1h02m", "3m07s", "12s").
@@ -168,7 +169,7 @@ var overviewTmpl = template.Must(template.New("overview").Parse(`<!doctype html>
 </head>
 <body>
 <h1>{{.Host}}{{if .Workspace}} <span class="muted">/ {{.Workspace}}</span>{{end}}</h1>
-<p>{{.FreeUnits}} free unit(s), {{.Queue}} queued.</p>
+<p>{{.FreeUnits}} free unit(s), {{.Queue}} queued.{{if .Suspended}} <span class="busy">Suspended by health checks: {{range $i, $u := .Suspended}}{{if $i}}, {{end}}{{$u}}{{end}}.</span>{{end}}</p>
 <table>
  <tr><th>unit</th><th>type</th><th>state</th><th>reservation</th></tr>
 {{range .Units}}
@@ -178,6 +179,12 @@ var overviewTmpl = template.Must(template.New("overview").Parse(`<!doctype html>
 {{if .Active}}
   <td class="busy">busy</td>
   <td><a href="/reservation/{{.Active.ID}}/status.html"><code>{{.Active.ID}}</code></a>{{if .Active.OwnerEmail}} <span class="muted">{{.Active.OwnerEmail}}{{if eq .Active.Actor "agent"}} (agent){{end}}</span>{{else if .Active.Owner}} <span class="muted">{{.Active.Owner}}</span>{{end}}</td>
+{{else if and .Health (eq .Health.State "suspended")}}
+  <td class="busy">suspended</td>
+  <td><code>{{.Health.Component}}</code>: {{.Health.Reason}}{{if .Health.Since}} <span class="muted">(failing since {{.Health.Since.UTC.Format "2006-01-02 15:04:05Z"}})</span>{{end}}</td>
+{{else if and .Health (eq .Health.State "suspect")}}
+  <td class="busy">suspect</td>
+  <td><code>{{.Health.Component}}</code>: {{.Health.Reason}} <span class="muted">(withheld until a probe passes)</span></td>
 {{else if .BlockedBy}}
   <td class="busy">blocked</td>
   <td class="muted">shares hardware with <code>{{.BlockedBy}}</code></td>
@@ -200,6 +207,6 @@ func renderReservation(w io.Writer, r *api.Reservation) error {
 func renderOverview(w io.Writer, s api.Status) error {
 	return overviewTmpl.Execute(w, overviewView{
 		Host: s.Host, Workspace: s.Workspace, Units: s.Units,
-		FreeUnits: s.FreeUnits, Queue: s.QueueLength,
+		FreeUnits: s.FreeUnits, Queue: s.QueueLength, Suspended: s.SuspendedUnits,
 	})
 }

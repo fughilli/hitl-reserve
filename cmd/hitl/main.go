@@ -271,6 +271,12 @@ func cmdStatus(args []string) error {
 			state := "free"
 			if u.Active != nil {
 				state = "BUSY (" + u.Active.Owner + ")"
+			} else if h := u.Health; h != nil && h.State != api.HealthOK {
+				state = strings.ToUpper(h.State) + " (" + h.Component + ": " + h.Reason
+				if h.Since != nil {
+					state += ", failing since " + h.Since.UTC().Format(time.RFC3339)
+				}
+				state += ")"
 			} else if u.BlockedBy != "" {
 				state = "BLOCKED (shares hardware with " + u.BlockedBy + ")"
 			}

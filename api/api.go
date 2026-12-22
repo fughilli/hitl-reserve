@@ -188,7 +188,72 @@ const (
 	// BlockedNoUnit: no unit on the host can ever serve this request (e.g. the pinned
 	// unit or every unit of the requested type has been unplugged).
 	BlockedNoUnit = "no-unit"
+	// BlockedSuspended: every unit that could serve this request is suspended by
+	// the host's own health checks (see UnitHealth). The daemon fails such a
+	// reservation at once (state released, Message "rig-down: ..." naming the
+	// units, their reasons and since when) rather than letting it wait.
+	BlockedSuspended = "suspended"
 )
+
+// Unit health states (see UnitHealth). Only HealthOK units are granted.
+const (
+	// HealthOK: the last probe passed (or the unit has nothing to probe).
+	HealthOK = "ok"
+	// HealthSuspect: the unit's last probe failed, fewer than the host's
+	// suspend threshold in a row. Not granted, but not yet suspended: one passing
+	// probe returns it to service.
+	HealthSuspect = "suspect"
+	// HealthSuspended: the unit failed its probe the host's suspend threshold of
+	// times in a row. Never granted; a request only it could serve fails as
+	// rig-down. It returns to service after the resume threshold of passes in a row.
+	HealthSuspended = "suspended"
+)
+
+// UnitHealth is what a host's own probes last concluded about a unit (or one of
+// its components). A unit's health is its worst component's.
+type UnitHealth struct {
+	State string `json:"state"` // HealthOK | HealthSuspect | HealthSuspended
+	// Component is the failing component (a unit's health only).
+	Component string `json:"component,omitempty"`
+	// Probe is the check that ran: "adb", "usb", "usb-location", "ios",
+	// "network", or "" when nothing about the component can be probed.
+	Probe string `json:"probe,omitempty"`
+	// Reason is the last failing probe's error ("" when ok).
+	Reason string `json:"reason,omitempty"`
+	// Since is when the current state began: the first failure of a failing
+	// streak (suspect, suspended), or the recovery (ok).
+	Since *time.Time `json:"since,omitempty"`
+	// SuspendedAt is when the failing streak reached the suspend threshold.
+	SuspendedAt *time.Time `json:"suspended_at,omitempty"`
+	// FailStreak / PassStreak are the consecutive failures / passes so far.
+	FailStreak int `json:"fail_streak,omitempty"`
+	PassStreak int `json:"pass_streak,omitempty"`
+	// LastProbeAt is when the component was last probed (nil = never: the unit
+	// has been held since the daemon started, or nothing is probeable).
+	LastProbeAt *time.Time `json:"last_probe_at,omitempty"`
+}
+
+// HealthEvent is one health state change (GET /health keeps the recent ones).
+type HealthEvent struct {
+	Time      time.Time `json:"time"`
+	Component string    `json:"component"`
+	Units     []string  `json:"units,omitempty"` // the units the component belongs to
+	From      string    `json:"from"`
+	To        string    `json:"to"`
+	Reason    string    `json:"reason,omitempty"`
+}
+
+// HealthReport is GET /health: the host's probe configuration, every probed
+// component's health, and the recent state changes (newest last).
+type HealthReport struct {
+	Host           string                `json:"host"`
+	Enabled        bool                  `json:"enabled"`
+	SuspendAfter   int                   `json:"suspend_after"` // consecutive failures to suspend
+	ResumeAfter    int                   `json:"resume_after"`  // consecutive passes to resume
+	Components     map[string]UnitHealth `json:"components"`
+	SuspendedUnits []string              `json:"suspended_units,omitempty"`
+	Events         []HealthEvent         `json:"events,omitempty"`
+}
 
 // Endpoint is where the holder connects once active. The reservation flow is
 // transport-agnostic: the client reads Host/Port/User out of the response and
@@ -290,6 +355,9 @@ type ComponentStatus struct {
 	Serial       string `json:"serial,omitempty"`
 	MatchSerial  string `json:"match_serial,omitempty"`
 	SerialPinned bool   `json:"serial_pinned,omitempty"`
+	// Health is this component's probe state (nil when health checks are off or
+	// it has never been probed).
+	Health *UnitHealth `json:"health,omitempty"`
 }
 
 // UnitStatus is one reservable unit's slice of a host's Status.
@@ -310,6 +378,9 @@ type UnitStatus struct {
 	// every ancestor (see Status.Domains), sorted. Omitted by a daemon without a
 	// domain registry.
 	Domains []string `json:"domains,omitempty"`
+	// Health is the unit's health (its worst component's); nil when the host runs
+	// no health checks. A unit whose Health.State is not HealthOK is never granted.
+	Health *UnitHealth `json:"health,omitempty"`
 }
 
 // DomainInfo describes one colocation domain: a named set of units that share a
@@ -364,8 +435,11 @@ type Status struct {
 	Shared       []SharedResourceInfo `json:"shared,omitempty"`       // host-level shared resources
 	Provisioning *ProvisioningNetwork `json:"provisioning,omitempty"` // onboarding network the host advertises, if any
 	LeaseSeconds int                  `json:"lease_seconds"`          // heartbeat lease window
-	FreeUnits    int                  `json:"free_units"`             // units immediately available
-	QueueLength  int                  `json:"queue_length"`           // waiters not yet assigned a unit
+	FreeUnits    int                  `json:"free_units"`             // units immediately available (healthy, unheld)
+	// SuspendedUnits names the units the host's health checks have suspended
+	// (each unit's Health says why and since when). Never granted.
+	SuspendedUnits []string `json:"suspended_units,omitempty"`
+	QueueLength    int      `json:"queue_length"` // waiters not yet assigned a unit
 	// MaxConcurrent is the host-wide cap on concurrently-active reservations (0 =
 	// unlimited); MaxConcurrentPerClass the per-unit-class (unit type) caps layered
 	// under it. Informational, so a client can tell "queued behind a cap" from

@@ -352,6 +352,8 @@ func (m *Manager) annotateQueuedLocked(cp *api.Reservation, qm queueModel) {
 	cp.Position = qm.pos[cp.ID]
 	cands := qm.cands[cp.ID]
 	switch {
+	case m.rigDownLocked(m.findLocked(cp.ID)) != nil:
+		cp.Blocked = api.BlockedSuspended
 	case m.cordoned:
 		cp.Blocked = api.BlockedCordoned
 	case len(cands) == 0, m.shapeUnservableLocked(cp.ID):
@@ -424,7 +426,7 @@ func (m *Manager) QueueSummary() api.QueueSummary {
 		for _, u := range m.units {
 			if u.Type == t {
 				tq.Units++
-				if !busy[u.Name] {
+				if !busy[u.Name] && !m.unitWithheldLocked(&u) {
 					tq.Free++
 				}
 			}
