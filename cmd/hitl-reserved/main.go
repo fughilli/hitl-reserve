@@ -31,6 +31,7 @@ import (
 	"github.com/fughilli/hitl-reserve/catalog"
 	"github.com/fughilli/hitl-reserve/discovery"
 	"github.com/fughilli/hitl-reserve/engine"
+	"github.com/fughilli/hitl-reserve/health"
 	"github.com/fughilli/hitl-reserve/identity"
 	"github.com/fughilli/hitl-reserve/metrics"
 	"github.com/fughilli/hitl-reserve/runner"
@@ -197,6 +198,15 @@ func main() {
 	systemdRun := flag.String("systemd-run", "", "systemd-run binary: start each podman environment in its own transient scope (hitl-env-<id>.scope) so a daemon restart/redeploy leaves running reservations alone and the new daemon re-adopts them. Empty = no scopes.")
 	autocapMode := flag.String("autocap", autocap.ModeAdvisory, `automatic concurrency cap from measured rig health (package autocap): "advisory" computes a suggested host cap once a minute and shows it in GET /limits ("suggested"), /status and /metrics (hitl_limit_suggested_*) without ever applying it; "off" disables it`)
 	autocapEvery := flag.Duration("autocap-interval", time.Minute, "how often the concurrency advisor samples the host (--autocap)")
+	healthMode := flag.String("health", "on", `unit health checks (package health): "on" probes every idle unit's components each --health-interval (a phone answers adb, a board is on its port and its tty opens, ...), withholds a unit whose probe fails and suspends it after --health-suspend-after failures in a row (or when it flaps); a request only suspended units could serve fails at once as rig-down. "off" never probes`)
+	healthEvery := flag.Duration("health-interval", 15*time.Second, "how often idle units are probed (--health); a released unit is also checked at once, before its next grant")
+	healthTimeout := flag.Duration("health-probe-timeout", 5*time.Second, "bound on one component's probe")
+	healthSuspend := flag.Int("health-suspend-after", health.DefaultThresholds.SuspendAfter, "consecutive failed probes that suspend a unit")
+	healthResume := flag.Int("health-resume-after", health.DefaultThresholds.ResumeAfter, "consecutive passing probes that bring a suspended unit back")
+	healthFlapWindow := flag.Int("health-flap-window", health.DefaultThresholds.FlapWindow, "a unit is also suspended when it flaps: --health-flap-episodes separate failing streaks within its last this-many probes (<= 64; 0 disables)")
+	healthFlapEpisodes := flag.Int("health-flap-episodes", health.DefaultThresholds.FlapEpisodes, "separate failing streaks within --health-flap-window probes that suspend a flapping unit (0 disables)")
+	healthSerialOpen := flag.Bool("health-serial-open", true, "the USB probe also opens and closes the board's tty (O_NONBLOCK; raises and drops DTR/RTS together, which never resets an ESP32 USB-Serial-JTAG board). A component with probe \"presence\" is never opened.")
+	adbBin := flag.String("adb", "", "adb binary for the Android health probe when a component's env names none ($ADB); default adb on PATH")
 	var mounts stringList
 	flag.Var(&mounts, "mount", "extra bind mount for every reservation environment, 'host[:container][:opts]' (repeatable). A host path that doesn't exist at start is skipped, so an optional host resource (e.g. a dbus socket) never breaks a rig that lacks it.")
 	flag.Parse()
@@ -312,7 +322,7 @@ func main() {
 		log.Printf("shared: name=%s kind=%s present=%v", b.Name(), b.Kind(), b.Present())
 	}
 
-	mgr := engine.New(host, lease, run,
+	opts := []engine.Option{
 		engine.WithUnits(res.Units),
 		engine.WithWorkspace(ws),
 		engine.WithSharedResources(res.Registry.Describe()),
@@ -326,7 +336,15 @@ func main() {
 		engine.WithDomains(res.Domains, domainDefaults(*defaultDomains, res.DefaultDomains)),
 		engine.WithScarceCaps(res.ScarceCaps, 0),
 		engine.WithPlanner(engine.PlannerConfig{Mode: *plannerMode, ReserveAfter: *reserveAfter, ScarcePenalty: *scarcePenalty}),
-	)
+	}
+	switch *healthMode {
+	case "on":
+		opts = append(opts, engine.WithHealth(health.Thresholds{SuspendAfter: *healthSuspend, ResumeAfter: *healthResume, FlapWindow: *healthFlapWindow, FlapEpisodes: *healthFlapEpisodes}))
+	case "off":
+	default:
+		log.Fatalf("unknown --health %q (want on|off)", *healthMode)
+	}
+	mgr := engine.New(host, lease, run, opts...)
 	if st := mgr.Status(); len(st.Domains) > 0 || len(st.ScarceCaps) > 0 {
 		for _, u := range st.Units {
 			log.Printf("domains: unit=%s %v", u.Name, u.Domains)
@@ -362,6 +380,20 @@ func main() {
 		initialDiscovery(ctx, mon, mgr)
 		go mon.Run(ctx, mgr)
 		log.Printf("discovery: enabled (glob=%s type=%s)", dcfg.Glob, dcfg.Type)
+	}
+
+	// Unit health: probe idle units' components; withhold and suspend broken ones.
+	// One sweep BEFORE serving (after discovery), so a restarted daemon never grants a
+	// unit that is already gone in the moment before its first probe.
+	if mgr.HealthEnabled() {
+		mon := &health.Monitor{Target: mgr, Checker: health.NewProber(*adbBin, *healthSerialOpen, runtime.GOOS), Timeout: *healthTimeout}
+		n := mon.Sweep(ctx)
+		log.Printf("health: initial sweep probed %d components; suspended units: %v", n, mgr.Status().SuspendedUnits)
+		go mon.Run(ctx, *healthEvery, mgr.HealthKick())
+		log.Printf("health: on (every %s, probe timeout %s, suspend after %d failures, resume after %d passes, serial open=%v)",
+			*healthEvery, *healthTimeout, *healthSuspend, *healthResume, *healthSerialOpen)
+	} else {
+		log.Printf("health: off")
 	}
 
 	// Reap expired leases periodically.
@@ -519,6 +551,12 @@ func routes(ctx context.Context, mgr *engine.Manager, reg *shared.Registry, work
 
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, mgr.Status())
+	})
+
+	// Unit health: every probed component's state, the suspended units and the
+	// recent state changes.
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, mgr.Health())
 	})
 
 	// Cheap, reservation-free queue overview (depth per class, ETA per unit type,
@@ -827,6 +865,7 @@ func writeMetrics(w io.Writer, snap engine.MetricsSnapshot, host metrics.HostSta
 		mw.Gauge("hitl_unit_busy", "1 if this unit has an active reservation.", v,
 			l(metrics.Label{Name: "unit", Value: u.Name}, metrics.Label{Name: "unit_type", Value: u.Type})...)
 	}
+	writeHealthMetrics(mw, snap, l)
 
 	// One series per active reservation, carrying the id/owner/unit a dashboard
 	// needs to table the reservation and deep-link to its

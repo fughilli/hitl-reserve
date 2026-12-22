@@ -83,6 +83,7 @@ type ComponentSpec struct {
 	Capabilities []string          `json:"capabilities,omitempty"` // extras beyond the type
 	MatchSerial  string            `json:"match_serial,omitempty"` // pin ONE board's USB serial (runner.Component.MatchSerial)
 	USBLocation  string            `json:"usb_location,omitempty"` // darwin: IOKit locationID of the board's port (runner.Component.USBLocation)
+	Probe        string            `json:"probe,omitempty"`        // health check: "" (default for its kind), "presence", "tcp", "off" (runner.Component.Probe)
 }
 
 // UnitSpec is one reservable unit.
@@ -324,6 +325,12 @@ func (c *Catalog) resolveComponent(cs ComponentSpec) (runner.Component, error) {
 		MatchSerial: cs.MatchSerial,
 		USBLocation: cs.USBLocation,
 		Address:     cs.Address,
+		Probe:       cs.Probe,
+	}
+	switch cs.Probe {
+	case "", "presence", "tcp", "off":
+	default:
+		return runner.Component{}, fmt.Errorf("component %q: unknown probe %q (want \"\", \"presence\", \"tcp\" or \"off\")", cs.Name, cs.Probe)
 	}
 	capSet := map[string]bool{}
 	if cs.Type != "" {

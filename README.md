@@ -55,6 +55,7 @@ Extracted from [`fughilli/splanc`](https://github.com/fughilli/splanc)'s
 | [`discovery`](discovery/discovery.go) | Optional live USB auto-discovery of boards. |
 | [`wifi`](wifi/wifi.go) | AP per-station stats (`iw station dump`) scoped to a reservation's stations. |
 | [`pool`](pool/pool.go) | Client-side multi-host selection ($HITL_HOSTS). |
+| [`health`](health/tracker.go) | Unit health checks: probes idle units' components (adb, USB port + tty, darwin USB tree), withholds failing units and suspends them after consecutive failures; a request only suspended units can serve fails as rig-down. |
 | [`autocap`](autocap/autocap.go) | Advisory automatic concurrency cap: suggests a host cap from measured rig health (USB over-current, board dropouts, memory, CPU, AP airtime), shown in `GET /limits` `suggested` and `hitl_limit_suggested_*`, never applied. |
 | [`metrics`](metrics/metrics.go) | Prometheus text exposition (stdlib). See [observability](observability/). |
 | [`cmd/hitl-reserved`](cmd/hitl-reserved/main.go) | The reservation daemon. |
@@ -237,6 +238,52 @@ and the daemon reads it on startup — so the host comes back still cordoned unt
 `GET /maintenance` returns `{cordoned, active, queued, drained}`. Endpoints:
 `POST /maintenance` (enter; `?wait=1` blocks until drained), `GET /maintenance`
 (status), `POST /maintenance/release` (leave).
+
+### Unit health checks
+
+Each daemon judges its own units (package [`health`](health/tracker.go)). Every
+`--health-interval` (15 s) it probes the components of its **idle** units, one
+at a time, each within `--health-probe-timeout` (5 s):
+
+| Component | Probe |
+| --- | --- |
+| Android phone (`HITL_ANDROID_SERIAL` env) | `adb -s SERIAL get-state` answers `device` (the component's `ADB` / `ADB_SERVER_SOCKET` env, else `--adb`) |
+| iPhone on darwin (`HITL_IOS_UDID`) | its UDID is in the USB tree (`ioreg`, cached) |
+| USB tty board (`devices`) | the device link resolves, a board sits behind it, a `match_serial` pin matches, and the tty opens (`O_NONBLOCK`; never resets an ESP32 USB-Serial-JTAG board; `--health-serial-open=false` or component `"probe": "presence"` skips the open) |
+| darwin board (`usb_location`) | a board is at that location, `match_serial` matches (passive; never opens the port) |
+| network component | not probed by default (its tests may take it down on purpose); `"probe": "tcp"` connects to its address |
+
+A component held by an active reservation is never probed: the probe claims the
+component first, and nothing using it is granted while the probe runs. A
+released unit is withheld until it passes one probe, so a unit that broke under
+a reservation is caught before the next job gets it.
+
+One failed probe makes a unit **suspect** (withheld until a probe passes).
+`--health-suspend-after` (8, about 105 s) failures in a row **suspend** it, and
+so does flapping: `--health-flap-episodes` (3) separate failing streaks within
+its last `--health-flap-window` (20) probes. `--health-resume-after` (4) passes in
+a row bring it back. The defaults come from measured noise: healthy idle
+components failed 0 of 4352 probes, so a failure is a real signal. K only has to
+outlast a legitimate absence after a release, such as a phone rebooting (adb
+gone for 30-60 s). A missing probe tool
+(no `adb`) leaves the component unprobed and logged, never suspended.
+
+Suspension never hides a failure:
+
+- `/status` gives each unit a `health` (state, failing component, probe, reason,
+  `since`, `suspended_at`) and lists `suspended_units`. Suspended units are not
+  counted in `free_units`. The HTML overview shows them.
+- `GET /health` returns every probed component and the recent state changes.
+- `/metrics`: `hitl_unit_suspended{unit,unit_type,component,probe}`,
+  `hitl_unit_health{state}`, `hitl_unit_health_since_seconds`,
+  `hitl_health_{probes,probe_failures,suspensions,resumes,rigdown_failures}_total`.
+- A queued request that only suspended units could serve fails at once. Its
+  state is `released`, `blocked` is `suspended`, and its message starts with
+  `rig-down:` and names each unit, why it is suspended and since when. The
+  reserve response says so too, and so does `GET /reservation/{id}`.
+
+Records persist in `<state-dir>/health.json`, so a restart does not hand out a
+suspended unit before its first probe. `--health=off` disables the checks.
 
 ### Wi-Fi station stats
 

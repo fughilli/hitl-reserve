@@ -126,3 +126,21 @@ func probeUSBLocation(loc string) (BoardIdentity, bool) {
 	}
 	return b, false
 }
+
+// USBSerialAttached reports whether a device with this USB serial is anywhere in
+// the macOS USB tree (`ioreg -p IOUSB`, cached like probeUSBLocation). Serials
+// compare ignoring case and punctuation, so an iPhone UDID with or without its
+// hyphen matches the serial the phone reports over USB. An error means ioreg
+// itself failed (the answer is unknown, not "absent").
+func USBSerialAttached(serial string) (bool, error) {
+	out, err := cachedIOReg()
+	if err != nil {
+		return false, err
+	}
+	for _, d := range parseIOReg(out) {
+		if d.serial != "" && SameSerial(d.serial, serial) {
+			return true, nil
+		}
+	}
+	return false, nil
+}

@@ -1,0 +1,29 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "health",
+    srcs = [
+        "monitor.go",
+        "probe.go",
+        "tracker.go",
+    ],
+    importpath = "github.com/fughilli/hitl-reserve/health",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//api",
+        "//runner",
+    ],
+)
+
+go_test(
+    name = "health_test",
+    srcs = [
+        "probe_test.go",
+        "tracker_test.go",
+    ],
+    embed = [":health"],
+    deps = [
+        "//api",
+        "//runner",
+    ],
+)

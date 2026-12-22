@@ -6,6 +6,7 @@ go_library(
         "capacity.go",
         "domains.go",
         "engine.go",
+        "health.go",
         "limits.go",
         "persist.go",
         "plan.go",
@@ -17,6 +18,7 @@ go_library(
     visibility = ["//visibility:public"],
     deps = [
         "//api",
+        "//health",
         "//metrics",
         "//runner",
         "//topology",
@@ -33,6 +35,7 @@ go_test(
         "domains_test.go",
         "engine_test.go",
         "health_counters_test.go",
+        "health_test.go",
         "lease_test.go",
         "limits_test.go",
         "maintenance_test.go",
@@ -48,6 +51,7 @@ go_test(
     embed = [":engine"],
     deps = [
         "//api",
+        "//health",
         "//runner",
     ],
 )

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/fughilli/hitl-reserve/api"
+	"github.com/fughilli/hitl-reserve/health"
 	"github.com/fughilli/hitl-reserve/runner"
 	"github.com/fughilli/hitl-reserve/topology"
 )
@@ -162,6 +163,24 @@ type Manager struct {
 	missingBusy   map[string]bool
 	// suggested is the advisor's latest output, shown in Limits (never applied).
 	suggested *api.SuggestedLimits
+
+	// Unit health (health.go): per-component records, components under a probe or
+	// awaiting their post-release check, the recent state changes, and snapshots of
+	// reservations failed as rig-down (so GET still explains them).
+	healthOn     bool
+	healthTh     health.Thresholds
+	healthRecs   map[string]health.Record
+	probing      map[string]bool
+	gate         map[string]bool
+	healthKick   chan struct{}
+	healthEvents []api.HealthEvent
+	ended        map[string]*api.Reservation
+	endedOrder   []string
+	cProbes      uint64
+	cProbeFails  uint64
+	cSuspensions uint64
+	cResumes     uint64
+	cRigDown     uint64
 }
 
 // Option configures a Manager.
@@ -246,6 +265,8 @@ func New(host string, lease time.Duration, run runner.Runner, opts ...Option) *M
 		lastPos: map[string]int{}, capsAlias: map[string]string{}, capa: newCapacity(),
 		adopting: map[string][]runner.Unit{}, partialSpec: map[string]string{},
 		missingBusy: map[string]bool{},
+		healthRecs:  map[string]health.Record{}, probing: map[string]bool{}, gate: map[string]bool{},
+		healthKick: make(chan struct{}, 1), ended: map[string]*api.Reservation{},
 	}
 	for k, v := range DefaultAging {
 		m.aging[k] = v
@@ -262,6 +283,7 @@ func New(host string, lease time.Duration, run runner.Runner, opts ...Option) *M
 		m.normalizeUnit(&m.units[i])
 	}
 	m.loadLimits()
+	m.loadHealth()
 	m.loadQueue()
 	// Persisted cordon: if the marker survives from a previous run, start cordoned so
 	// a maintenance window holds across the restart it was taken for.
@@ -398,6 +420,10 @@ func (m *Manager) Reserve(ctx context.Context, req api.ReserveRequest) *api.Rese
 	if v := m.viewLocked(r.ID); v != nil {
 		return v
 	}
+	if v, ok := m.ended[r.ID]; ok { // failed as rig-down: only suspended units serve it
+		cp := *v
+		return &cp
+	}
 	// reconcile dropped it (an immediate start failed). Surface that as a released
 	// snapshot rather than nil, so the caller gets a diagnosable response.
 	return &api.Reservation{ID: r.ID, Owner: r.Owner, State: api.StateReleased, CreatedAt: now,
@@ -410,6 +436,10 @@ func (m *Manager) Get(id string) (*api.Reservation, error) {
 	defer m.mu.Unlock()
 	if v := m.viewLocked(id); v != nil {
 		return v, nil
+	}
+	if v, ok := m.ended[id]; ok {
+		cp := *v
+		return &cp, nil
 	}
 	return nil, ErrNotFound
 }
@@ -525,6 +555,7 @@ func (m *Manager) Release(ctx context.Context, id, reason string) error {
 	held := unitsOf(r)
 	m.removeLocked(id)
 	if wasActive {
+		m.gateUnitsLocked(held) // checked before the next grant
 		for _, unit := range held {
 			m.markUnitProgressLocked(unit) // the queue is draining for every waiter this unit serves
 		}
@@ -697,6 +728,7 @@ func (m *Manager) Status() api.Status {
 			Capabilities: u.Capabilities,
 			Active:       holders[u.Name],
 			Domains:      m.domains.Closure(u.Domains),
+			Health:       m.unitHealthLocked(u),
 		}
 		if us.Active == nil {
 			us.BlockedBy = blockedBy(u, held)
@@ -709,10 +741,14 @@ func (m *Manager) Status() api.Status {
 			if b, ok := BoardProbe(c); ok || b.DevicePath != "" || b.Port != "" {
 				cs.DevicePath, cs.Port, cs.Serial = b.DevicePath, b.Port, b.Serial
 			}
+			if rec, ok := m.healthRecs[c.Name]; ok && m.healthOn {
+				v := rec.View()
+				cs.Health = &v
+			}
 			us.SerialPinned = us.SerialPinned || cs.SerialPinned
 			us.Components = append(us.Components, cs)
 		}
-		if us.Active == nil && us.BlockedBy == "" {
+		if us.Active == nil && us.BlockedBy == "" && !m.unitWithheldLocked(u) {
 			s.FreeUnits++
 		}
 		s.Units = append(s.Units, us)
@@ -722,6 +758,7 @@ func (m *Manager) Status() api.Status {
 			s.QueueLength++
 		}
 	}
+	s.SuspendedUnits = m.suspendedUnitsLocked()
 	return s
 }
 
@@ -788,6 +825,11 @@ type MetricsSnapshot struct {
 	Limits       api.Limits
 	Adopted      uint64
 	AdoptDropped uint64
+
+	// Health is each unit's health (nil when health checks are off) and
+	// HealthCounters the probe/suspension counters (health.go).
+	Health         []UnitHealthMetric
+	HealthCounters HealthCounters
 }
 
 // Metrics returns a MetricsSnapshot for /metrics.
@@ -854,6 +896,7 @@ func (m *Manager) Metrics() MetricsSnapshot {
 		}
 		snap.Units = append(snap.Units, DeviceMetric{Name: u.Name, Type: u.Type, Busy: b})
 	}
+	snap.Health, snap.HealthCounters = m.healthMetricsLocked()
 	return snap
 }
 
@@ -1098,6 +1141,7 @@ func (m *Manager) evictUnitLocked(name string) {
 // so a batch of reservations fills all units and a failed start doesn't strand the
 // rest. A shaped reservation starts all of its members or none.
 func (m *Manager) reconcileLocked(ctx context.Context) {
+	m.failRigDownLocked()
 	for {
 		wasIdle := !m.anyActiveLocked()
 		units, head := m.nextAssignmentLocked()
@@ -1222,7 +1266,7 @@ func (m *Manager) nextAssignmentLocked() ([]*runner.Unit, *api.Reservation) {
 	held := m.heldComponentsLocked()
 	var free []int
 	for i := range m.units {
-		if !busy[m.units[i].Name] && blockedBy(&m.units[i], held) == "" {
+		if !busy[m.units[i].Name] && blockedBy(&m.units[i], held) == "" && !m.unitWithheldLocked(&m.units[i]) {
 			free = append(free, i)
 		}
 	}
