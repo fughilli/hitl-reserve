@@ -247,7 +247,7 @@ at a time, each within `--health-probe-timeout` (5 s):
 
 | Component | Probe |
 | --- | --- |
-| Android phone (`HITL_ANDROID_SERIAL` env) | `adb -s SERIAL get-state` answers `device` (the component's `ADB` / `ADB_SERVER_SOCKET` env, else `--adb`) |
+| Android phone (`HITL_ANDROID_SERIAL` env) | the host's running adb server (the component's `ADB_SERVER_SOCKET`, else `127.0.0.1:5037`) says the serial is `device`. The probe uses the adb host protocol and never starts a server, because a server started by the daemon would hold an adb key the phones never authorised |
 | iPhone on darwin (`HITL_IOS_UDID`) | its UDID is in the USB tree (`ioreg`, cached) |
 | USB tty board (`devices`) | the device link resolves, a board sits behind it, a `match_serial` pin matches, and the tty opens (`O_NONBLOCK`; never resets an ESP32 USB-Serial-JTAG board; `--health-serial-open=false` or component `"probe": "presence"` skips the open) |
 | darwin board (`usb_location`) | a board is at that location, `match_serial` matches (passive; never opens the port) |
@@ -265,8 +265,9 @@ its last `--health-flap-window` (20) probes. `--health-resume-after` (4) passes 
 a row bring it back. The defaults come from measured noise: healthy idle
 components failed 0 of 4352 probes, so a failure is a real signal. K only has to
 outlast a legitimate absence after a release, such as a phone rebooting (adb
-gone for 30-60 s). A missing probe tool
-(no `adb`) leaves the component unprobed and logged, never suspended.
+gone for 30-60 s). A check that cannot run
+on the host (no adb server) leaves the component unprobed and logged, never
+suspended.
 
 Suspension never hides a failure:
 

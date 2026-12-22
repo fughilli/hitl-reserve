@@ -206,7 +206,6 @@ func main() {
 	healthFlapWindow := flag.Int("health-flap-window", health.DefaultThresholds.FlapWindow, "a unit is also suspended when it flaps: --health-flap-episodes separate failing streaks within its last this-many probes (<= 64; 0 disables)")
 	healthFlapEpisodes := flag.Int("health-flap-episodes", health.DefaultThresholds.FlapEpisodes, "separate failing streaks within --health-flap-window probes that suspend a flapping unit (0 disables)")
 	healthSerialOpen := flag.Bool("health-serial-open", true, "the USB probe also opens and closes the board's tty (O_NONBLOCK; raises and drops DTR/RTS together, which never resets an ESP32 USB-Serial-JTAG board). A component with probe \"presence\" is never opened.")
-	adbBin := flag.String("adb", "", "adb binary for the Android health probe when a component's env names none ($ADB); default adb on PATH")
 	var mounts stringList
 	flag.Var(&mounts, "mount", "extra bind mount for every reservation environment, 'host[:container][:opts]' (repeatable). A host path that doesn't exist at start is skipped, so an optional host resource (e.g. a dbus socket) never breaks a rig that lacks it.")
 	flag.Parse()
@@ -386,7 +385,7 @@ func main() {
 	// One sweep BEFORE serving (after discovery), so a restarted daemon never grants a
 	// unit that is already gone in the moment before its first probe.
 	if mgr.HealthEnabled() {
-		mon := &health.Monitor{Target: mgr, Checker: health.NewProber(*adbBin, *healthSerialOpen, runtime.GOOS), Timeout: *healthTimeout}
+		mon := &health.Monitor{Target: mgr, Checker: health.NewProber(*healthSerialOpen, runtime.GOOS), Timeout: *healthTimeout}
 		n := mon.Sweep(ctx)
 		log.Printf("health: initial sweep probed %d components; suspended units: %v", n, mgr.Status().SuspendedUnits)
 		go mon.Run(ctx, *healthEvery, mgr.HealthKick())
