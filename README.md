@@ -294,13 +294,21 @@ daemon also samples the AP every `--health-interval` (`--health-ap off`
 disables it), sending nothing to a DUT or the air:
 
 - `iw dev IFACE info` must succeed and say `type AP`.
-- Demand against supply: each grant of a unit with capability
-  `--health-ap-capability` (`wss-app`) is demand; an authorized station that
-  joined after it (`iw dev IFACE station dump`: authorized, joined `connected
-  time` ago) meets it. When `--health-ap-min-demand` (3) reservations granted
-  `--health-ap-grace` (4 min) or more ago are all unmet, the sample fails.
-  Stations still associated from before do not count, so an AP that keeps its
-  old stations but refuses new ones is caught.
+- Demand against supply, keyed by the DUTs' own MACs: each grant of a unit
+  with capability `--health-ap-capability` (`wss-app`) is demand for its
+  boards' MACs (an ESP32's USB serial is its base MAC; it joins as base+0..3).
+  It is met when one of them shows as an authorized station that joined after
+  the grant (`iw dev IFACE station dump`: authorized, joined `connected time`
+  ago), or when any known DUT joined after it. When `--health-ap-min-demand`
+  (3) reservations granted `--health-ap-grace` (4 min) or more ago are all
+  unmet, the sample fails. Other stations (a P4's C6, randomized MACs) and
+  stations still associated from before never meet demand: rig-5's AP in train
+  1223-302 kept admitting those while it ignored every DUT. Grants whose boards
+  have no MAC serial (behind a USB bridge) are not counted.
+
+`iw` is the daemon's `--iw` (the nix module passes a store path). A missing
+binary is never a failure: the AP is then not judged, and the daemon logs that
+once.
 
 Samples use the same thresholds and flap rule as unit probes. A down AP
 suspends no unit: units that need it are withheld, a request only they could

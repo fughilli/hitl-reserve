@@ -55,12 +55,38 @@ func (m *Manager) noteAPGrantLocked(id string, units []*runner.Unit, now time.Ti
 	if !m.apOnLocked() {
 		return
 	}
+	var macs []string
 	for _, u := range units {
 		if m.unitNeedsAPLocked(u) {
-			m.ap.Granted(id, now)
-			return
+			macs = append(macs, unitMACs(u)...)
 		}
 	}
+	m.ap.Granted(id, now, macs)
+}
+
+// unitMACs are the Wi-Fi MACs u's boards join with (health.DUTMACs of each
+// component's attached-board serial, else its pinned serial).
+func unitMACs(u *runner.Unit) []string {
+	var out []string
+	for _, c := range u.Components {
+		serial := c.MatchSerial
+		if b, ok := BoardProbe(c); ok && b.Serial != "" {
+			serial = b.Serial
+		}
+		out = append(out, health.DUTMACs(serial)...)
+	}
+	return out
+}
+
+// knownAPMACsLocked are the MACs of every unit that needs the AP.
+func (m *Manager) knownAPMACsLocked() []string {
+	var out []string
+	for i := range m.units {
+		if m.unitNeedsAPLocked(&m.units[i]) {
+			out = append(out, unitMACs(&m.units[i])...)
+		}
+	}
+	return out
 }
 
 // apUnitsLocked names the units that need the AP.
@@ -85,7 +111,14 @@ func (m *Manager) ObserveAP(ctx context.Context, s health.APSample) {
 	}
 	now := m.now()
 	old := m.ap.Record()
-	rec, lapsed := m.ap.Observe(s, now)
+	if s.NoTool != "" {
+		if !m.apNoToolWarned {
+			m.apNoToolWarned = true
+			log.Printf("health: AP %s is NOT checked: %s", m.ap.Iface, s.NoTool)
+		}
+		return
+	}
+	rec, lapsed := m.ap.Observe(s, m.knownAPMACsLocked(), now)
 	m.cAPSamples++
 	if s.Err != nil || rec.FailStreak > old.FailStreak {
 		m.cAPFails++

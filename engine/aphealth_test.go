@@ -13,11 +13,12 @@ import (
 
 // apBench: two C6s that need the AP (wss-app) and a C5 that does not.
 func apBench() []runner.Unit {
-	c := func(n string) runner.Component { return runner.Component{Name: n, Kind: "usb"} }
+	// Pinned serials (documentation MACs) are the DUTs' base MACs.
+	c := func(n, mac string) runner.Component { return runner.Component{Name: n, Kind: "usb", MatchSerial: mac} }
 	return []runner.Unit{
-		{Name: "c6-a", Type: "esp32c6", Capabilities: []string{"chip:esp32c6", "wss-app"}, Components: []runner.Component{c("c6-a")}},
-		{Name: "c6-b", Type: "esp32c6", Capabilities: []string{"chip:esp32c6", "wss-app"}, Components: []runner.Component{c("c6-b")}},
-		{Name: "c5-a", Type: "esp32c5", Capabilities: []string{"chip:esp32c5", "flash"}, Components: []runner.Component{c("c5-a")}},
+		{Name: "c6-a", Type: "esp32c6", Capabilities: []string{"chip:esp32c6", "wss-app"}, Components: []runner.Component{c("c6-a", "00:00:5e:00:53:0a")}},
+		{Name: "c6-b", Type: "esp32c6", Capabilities: []string{"chip:esp32c6", "wss-app"}, Components: []runner.Component{c("c6-b", "00:00:5e:00:53:0b")}},
+		{Name: "c5-a", Type: "esp32c5", Capabilities: []string{"chip:esp32c5", "flash"}, Components: []runner.Component{c("c5-a", "00:00:5e:00:53:0c")}},
 	}
 }
 
@@ -33,8 +34,10 @@ func TestAPDownIsRigDownWithoutSuspendingUnits(t *testing.T) {
 	ctx := context.Background()
 	mon.Sweep(ctx)
 
-	// Three reservations of AP units; no DUT ever joins (old stations only).
-	stale := health.APSample{Authorized: 1, NewestAssoc: clk.now().Add(-3 * time.Hour)}
+	// Three reservations of AP units; no DUT ever joins, while a stranger (a
+	// randomized MAC) keeps joining and c6-a stays associated from before.
+	stale := health.APSample{Authorized: 2, Joins: map[string]time.Time{
+		"00:00:5e:00:53:0a": clk.now().Add(-3 * time.Hour), "02:00:00:00:00:99": clk.now()}}
 	for i := 0; i < 3; i++ {
 		r := m.Reserve(ctx, typed("ci", "esp32c6"))
 		if r.State != api.StateActive {
@@ -74,7 +77,7 @@ func TestAPDownIsRigDownWithoutSuspendingUnits(t *testing.T) {
 	if r.State != api.StateReleased || r.Blocked != api.BlockedSuspended {
 		t.Fatalf("esp32c6 request with the AP down: %+v", r)
 	}
-	for _, want := range []string{ReasonRigDown, "c6-a (needs the host's Wi-Fi AP ap0, which is down: AP ap0: no station has joined", "c6-b (needs", "down since"} {
+	for _, want := range []string{ReasonRigDown, "c6-a (needs the host's Wi-Fi AP ap0, which is down: AP ap0: none of the DUTs of 3 reservations", "c6-b (needs", "down since"} {
 		if !strings.Contains(r.Message, want) {
 			t.Errorf("rig-down message lacks %q: %s", want, r.Message)
 		}
@@ -102,7 +105,7 @@ func TestAPDownIsRigDownWithoutSuspendingUnits(t *testing.T) {
 	}
 
 	// A retrying DUT gets in: the AP is back after ResumeAfter samples.
-	joined := health.APSample{Authorized: 2, NewestAssoc: clk.now().Add(-5 * time.Second)}
+	joined := health.APSample{Authorized: 2, Joins: map[string]time.Time{"00:00:5e:00:53:0b": clk.now().Add(-5 * time.Second)}}
 	for i := 0; i < th.ResumeAfter; i++ {
 		m.ObserveAP(ctx, joined)
 		clk.advance(15 * time.Second)
@@ -156,3 +159,23 @@ func TestAPCheckOffIsInert(t *testing.T) {
 type errStr string
 
 func (e errStr) Error() string { return string(e) }
+
+// A missing iw never takes the AP down, however much demand is unmet.
+func TestAPMissingToolNeverDown(t *testing.T) {
+	clk := newClock()
+	th := health.Thresholds{SuspendAfter: 1, ResumeAfter: 1}
+	w := health.NewAPWatch("ap0", th)
+	w.MinDemand = 1
+	m := New("rig", time.Hour, newFakeRunner(), WithUnits(apBench()), WithClock(clk.now), WithHealth(th), WithAPHealth(w, ""))
+	ctx := context.Background()
+	if r := m.Reserve(ctx, typed("ci", "esp32c6")); r.State != api.StateActive {
+		t.Fatalf("reserve: %+v", r)
+	}
+	clk.advance(time.Hour / 6)
+	for i := 0; i < 10; i++ {
+		m.ObserveAP(ctx, health.APSample{NoTool: "iw: executable file not found in $PATH"})
+	}
+	if st := m.Status(); st.AP.State != api.HealthOK || m.Metrics().AP.Samples != 0 {
+		t.Fatalf("missing tool judged the AP: %+v", st.AP)
+	}
+}

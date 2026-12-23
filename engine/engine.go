@@ -188,6 +188,8 @@ type Manager struct {
 	cAPSamples uint64
 	cAPFails   uint64
 	cAPDowns   uint64
+	// apNoToolWarned: the AP could not be read for a missing tool (logged once).
+	apNoToolWarned bool
 }
 
 // Option configures a Manager.
