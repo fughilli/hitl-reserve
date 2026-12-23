@@ -53,5 +53,28 @@ func writeHealthMetrics(mw *metrics.Writer, snap engine.MetricsSnapshot, l func(
 	mw.Counter("hitl_health_probe_failures_total", "Component health probes that failed.", float64(hc.ProbeFailures), l()...)
 	mw.Counter("hitl_health_suspensions_total", "Times a component was suspended.", float64(hc.Suspensions), l()...)
 	mw.Counter("hitl_health_resumes_total", "Times a suspended component came back.", float64(hc.Resumes), l()...)
-	mw.Counter("hitl_health_rigdown_failures_total", "Reservations failed as rig-down because only suspended units could serve them.", float64(hc.RigDownFailures), l()...)
+	if ap := snap.AP; ap != nil {
+		apL := func(extra ...metrics.Label) []metrics.Label {
+			return l(append([]metrics.Label{{Name: "iface", Value: ap.Iface}}, extra...)...)
+		}
+		down := 0.0
+		if ap.State == api.HealthSuspended {
+			down = 1
+		}
+		mw.Gauge("hitl_ap_down", "1 if the host's provisioning AP is down by its health check (units needing it are rig-down; none is suspended).", down, apL()...)
+		for _, st := range []string{api.HealthOK, api.HealthSuspect, api.HealthSuspended} {
+			v := 0.0
+			if ap.State == st {
+				v = 1
+			}
+			mw.Gauge("hitl_ap_health", "One-hot provisioning-AP health state (ok, suspect = last sample failed, suspended = down).", v, apL(metrics.Label{Name: "state", Value: st})...)
+		}
+		if !ap.Since.IsZero() {
+			mw.Gauge("hitl_ap_health_since_seconds", "Unix time the AP's current health state began.", float64(ap.Since.Unix()), apL(metrics.Label{Name: "state", Value: ap.State})...)
+		}
+		mw.Counter("hitl_ap_samples_total", "Provisioning-AP health samples taken.", float64(ap.Samples), apL()...)
+		mw.Counter("hitl_ap_sample_failures_total", "Provisioning-AP health samples that failed.", float64(ap.Failures), apL()...)
+		mw.Counter("hitl_ap_downs_total", "Times the provisioning AP went down.", float64(ap.DownCount), apL()...)
+	}
+	mw.Counter("hitl_health_rigdown_failures_total", "Reservations failed as rig-down because only down units (suspended, or needing a down AP) could serve them.", float64(hc.RigDownFailures), l()...)
 }

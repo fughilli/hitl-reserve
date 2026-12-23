@@ -19,6 +19,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -205,6 +206,11 @@ func main() {
 	healthResume := flag.Int("health-resume-after", health.DefaultThresholds.ResumeAfter, "consecutive passing probes that bring a suspended unit back")
 	healthFlapWindow := flag.Int("health-flap-window", health.DefaultThresholds.FlapWindow, "a unit is also suspended when it flaps: --health-flap-episodes separate failing streaks within its last this-many probes (<= 64; 0 disables)")
 	healthFlapEpisodes := flag.Int("health-flap-episodes", health.DefaultThresholds.FlapEpisodes, "separate failing streaks within --health-flap-window probes that suspend a flapping unit (0 disables)")
+	healthAP := flag.String("health-ap", "on", `provisioning-AP health check (needs --health on and --wifi-iface): "on" samples the AP every --health-interval (`+"`iw dev IFACE info`"+` must say type AP; and when --health-ap-min-demand reservations of units with capability --health-ap-capability were granted --health-ap-grace or more ago and no station has joined since, the sample fails). Samples use the --health-suspend-after/--health-resume-after/flap thresholds; a down AP suspends no unit, but a request only units needing it could serve fails as rig-down. "off" never samples`)
+	healthAPCap := flag.String("health-ap-capability", engine.DefaultAPCapability, "units with this capability need the provisioning AP (--health-ap)")
+	healthAPWindow := flag.Duration("health-ap-window", health.DefaultAPWindow, "how far back grants count as demand on the AP, and how long a down AP with no evidence either way stays down before the next grants re-test it (--health-ap)")
+	healthAPGrace := flag.Duration("health-ap-grace", health.DefaultAPGrace, "time a granted unit has to flash, boot and join the AP before its reservation counts as unmet demand (--health-ap)")
+	healthAPMinDemand := flag.Int("health-ap-min-demand", health.DefaultAPMinDemand, "unmet reservations (granted, past --health-ap-grace, nothing joined since) that fail an AP sample (--health-ap)")
 	healthSerialOpen := flag.Bool("health-serial-open", true, "the USB probe also opens and closes the board's tty (O_NONBLOCK; raises and drops DTR/RTS together, which never resets an ESP32 USB-Serial-JTAG board). A component with probe \"presence\" is never opened.")
 	var mounts stringList
 	flag.Var(&mounts, "mount", "extra bind mount for every reservation environment, 'host[:container][:opts]' (repeatable). A host path that doesn't exist at start is skipped, so an optional host resource (e.g. a dbus socket) never breaks a rig that lacks it.")
@@ -336,12 +342,25 @@ func main() {
 		engine.WithScarceCaps(res.ScarceCaps, 0),
 		engine.WithPlanner(engine.PlannerConfig{Mode: *plannerMode, ReserveAfter: *reserveAfter, ScarcePenalty: *scarcePenalty}),
 	}
+	healthTh := health.Thresholds{SuspendAfter: *healthSuspend, ResumeAfter: *healthResume, FlapWindow: *healthFlapWindow, FlapEpisodes: *healthFlapEpisodes}
 	switch *healthMode {
 	case "on":
-		opts = append(opts, engine.WithHealth(health.Thresholds{SuspendAfter: *healthSuspend, ResumeAfter: *healthResume, FlapWindow: *healthFlapWindow, FlapEpisodes: *healthFlapEpisodes}))
+		opts = append(opts, engine.WithHealth(healthTh))
 	case "off":
 	default:
 		log.Fatalf("unknown --health %q (want on|off)", *healthMode)
+	}
+	var apWatch *health.APWatch
+	switch *healthAP {
+	case "on":
+		if *healthMode == "on" && *wifiIface != "" {
+			apWatch = health.NewAPWatch(*wifiIface, healthTh)
+			apWatch.Window, apWatch.Grace, apWatch.MinDemand = *healthAPWindow, *healthAPGrace, *healthAPMinDemand
+			opts = append(opts, engine.WithAPHealth(apWatch, *healthAPCap))
+		}
+	case "off":
+	default:
+		log.Fatalf("unknown --health-ap %q (want on|off)", *healthAP)
 	}
 	mgr := engine.New(host, lease, run, opts...)
 	if st := mgr.Status(); len(st.Domains) > 0 || len(st.ScarceCaps) > 0 {
@@ -391,6 +410,34 @@ func main() {
 		go mon.Run(ctx, *healthEvery, mgr.HealthKick())
 		log.Printf("health: on (every %s, probe timeout %s, suspend after %d failures, resume after %d passes, serial open=%v)",
 			*healthEvery, *healthTimeout, *healthSuspend, *healthResume, *healthSerialOpen)
+		if apWatch != nil {
+			iwPath := *iwBin
+			run := func(ctx context.Context, args ...string) (string, error) {
+				out, err := exec.CommandContext(ctx, iwPath, args...).Output()
+				return string(out), err
+			}
+			sample := func() {
+				sctx, cancel := context.WithTimeout(ctx, *healthTimeout)
+				defer cancel()
+				mgr.ObserveAP(ctx, health.SampleAP(sctx, apWatch.Iface, run, time.Now()))
+			}
+			go func() {
+				t := time.NewTicker(*healthEvery)
+				defer t.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-t.C:
+						sample()
+					}
+				}
+			}()
+			log.Printf("health: AP check on (iface=%s, units with %q need it; window %s, grace %s, min demand %d)",
+				apWatch.Iface, *healthAPCap, apWatch.Window, apWatch.Grace, apWatch.MinDemand)
+		} else {
+			log.Printf("health: AP check off")
+		}
 	} else {
 		log.Printf("health: off")
 	}

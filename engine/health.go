@@ -222,7 +222,7 @@ func (m *Manager) unitWithheldLocked(u *runner.Unit) bool {
 			return true
 		}
 	}
-	return false
+	return m.apBlocksLocked(u)
 }
 
 // unitSuspendedLocked reports whether a component of u is suspended.
@@ -283,9 +283,9 @@ func (m *Manager) describeSuspendedLocked(u *runner.Unit) string {
 }
 
 // rigDownLocked returns, for a queued reservation, the descriptions of the
-// suspended units that are the only ones able to serve one of its members, or nil
-// when every member has some unit that is not suspended (or none at all: that is
-// BlockedNoUnit, a different failure).
+// down units (suspended, or needing an AP that is down) that are the only ones
+// able to serve one of its members, or nil when every member has some unit that
+// is not down (or none at all: that is BlockedNoUnit, a different failure).
 func (m *Manager) rigDownLocked(r *api.Reservation) []string {
 	if !m.healthOn {
 		return nil
@@ -306,11 +306,17 @@ func (m *Manager) rigDownLocked(r *api.Reservation) []string {
 		}
 		var why []string
 		for _, u := range cands {
-			if !m.unitSuspendedLocked(u) {
+			switch {
+			case m.unitSuspendedLocked(u):
+				why = append(why, m.describeSuspendedLocked(u))
+			case m.apBlocksLocked(u):
+				why = append(why, m.describeAPDownLocked(u))
+			default:
 				why = nil
+			}
+			if why == nil {
 				break
 			}
-			why = append(why, m.describeSuspendedLocked(u))
 		}
 		if why != nil {
 			return why
@@ -338,7 +344,7 @@ func (m *Manager) failRigDownLocked() {
 		}
 	}
 	for i, r := range doomed {
-		msg := ReasonRigDown + "every unit on " + m.host + " that can serve this request is suspended by the host's health checks: " +
+		msg := ReasonRigDown + "every unit on " + m.host + " that can serve this request is down by the host's health checks: " +
 			strings.Join(whys[i], "; ")
 		log.Printf("health: reservation %s failed: %s", r.ID, msg)
 		v := m.viewLocked(r.ID)
@@ -381,6 +387,7 @@ func (m *Manager) Health() api.HealthReport {
 		rep.Components[name] = rec.View()
 	}
 	rep.SuspendedUnits = m.suspendedUnitsLocked()
+	rep.AP = m.apViewLocked()
 	return rep
 }
 

@@ -3,6 +3,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "engine",
     srcs = [
+        "aphealth.go",
         "capacity.go",
         "domains.go",
         "engine.go",
@@ -29,6 +30,7 @@ go_test(
     name = "engine_test",
     srcs = [
         "adopt_test.go",
+        "aphealth_test.go",
         "boardid_status_test.go",
         "capacity_test.go",
         "class_cap_test.go",

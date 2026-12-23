@@ -181,6 +181,13 @@ type Manager struct {
 	cSuspensions uint64
 	cResumes     uint64
 	cRigDown     uint64
+
+	// The provisioning AP's health (aphealth.go): nil when the check is off.
+	ap         *health.APWatch
+	apCap      string
+	cAPSamples uint64
+	cAPFails   uint64
+	cAPDowns   uint64
 }
 
 // Option configures a Manager.
@@ -759,6 +766,7 @@ func (m *Manager) Status() api.Status {
 		}
 	}
 	s.SuspendedUnits = m.suspendedUnitsLocked()
+	s.AP = m.apViewLocked()
 	return s
 }
 
@@ -830,6 +838,8 @@ type MetricsSnapshot struct {
 	// HealthCounters the probe/suspension counters (health.go).
 	Health         []UnitHealthMetric
 	HealthCounters HealthCounters
+	// AP is the provisioning AP's health (aphealth.go); nil when not checked.
+	AP *APMetric
 }
 
 // Metrics returns a MetricsSnapshot for /metrics.
@@ -897,6 +907,7 @@ func (m *Manager) Metrics() MetricsSnapshot {
 		snap.Units = append(snap.Units, DeviceMetric{Name: u.Name, Type: u.Type, Busy: b})
 	}
 	snap.Health, snap.HealthCounters = m.healthMetricsLocked()
+	snap.AP = m.apMetricLocked()
 	return snap
 }
 
@@ -1181,6 +1192,7 @@ func (m *Manager) reconcileLocked(ctx context.Context) {
 		head.State = api.StateActive
 		head.StartedAt = &now
 		m.noteStartLocked(head.ID, now)
+		m.noteAPGrantLocked(head.ID, units, now)
 		// Keep the heartbeat-driven expiry: activation is not a sign of life. Granting
 		// a fresh lease here let a waiter whose client died while queued (a cancelled
 		// CI job) hold the unit for one more full lease with nobody on it — on the

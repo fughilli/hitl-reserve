@@ -90,3 +90,46 @@ func TestHealthSurfaces(t *testing.T) {
 		t.Fatalf("GET after rig-down: %+v", again)
 	}
 }
+
+// A down AP shows in /status, /health and /metrics, with no unit suspended.
+func TestAPHealthSurfaces(t *testing.T) {
+	units := []runner.Unit{
+		{Name: "c6-a", Type: "esp32c6", Capabilities: []string{"wss-app"}, Components: []runner.Component{{Name: "c6-a"}}},
+	}
+	th := health.Thresholds{SuspendAfter: 2, ResumeAfter: 2}
+	mgr := engine.New("rig", time.Minute, noopRunner{}, engine.WithUnits(units), engine.WithHealth(th),
+		engine.WithAPHealth(health.NewAPWatch("ap0", th), ""))
+	for i := 0; i < 2; i++ {
+		mgr.ObserveAP(context.Background(), health.APSample{Err: errors.New("interface is in managed mode, not AP")})
+	}
+	srv := httptest.NewServer(routes(context.Background(), mgr, shared.NewRegistry(), "ws", identity.New(identity.ModeNone), nil, ""))
+	t.Cleanup(srv.Close)
+
+	var st api.Status
+	getJSON(t, srv.URL+"/status", &st)
+	if st.AP == nil || st.AP.State != api.HealthSuspended || len(st.SuspendedUnits) != 0 {
+		t.Fatalf("/status ap = %+v suspended_units = %v", st.AP, st.SuspendedUnits)
+	}
+	var rep api.HealthReport
+	getJSON(t, srv.URL+"/health", &rep)
+	if rep.AP == nil || rep.AP.Reason != "AP ap0: interface is in managed mode, not AP" {
+		t.Fatalf("/health ap = %+v", rep.AP)
+	}
+	resp, err := http.Get(srv.URL + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	for _, want := range []string{
+		`hitl_ap_down{host="rig",iface="ap0",workspace=""} 1`,
+		`hitl_ap_health{host="rig",iface="ap0",state="suspended",workspace=""} 1`,
+		`hitl_ap_downs_total{host="rig",iface="ap0",workspace=""} 1`,
+		`hitl_ap_sample_failures_total{host="rig",iface="ap0",workspace=""} 2`,
+		`hitl_unit_suspended{component="",host="rig",probe="",unit="c6-a",unit_type="esp32c6",workspace=""} 0`,
+	} {
+		if !strings.Contains(string(body), want) {
+			t.Errorf("/metrics lacks %s", want)
+		}
+	}
+}

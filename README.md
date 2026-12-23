@@ -286,6 +286,32 @@ Suspension never hides a failure:
 Records persist in `<state-dir>/health.json`, so a restart does not hand out a
 suspended unit before its first probe. `--health=off` disables the checks.
 
+### Provisioning-AP health
+
+A rig whose AP stops letting DUTs join breaks every Wi-Fi test while each board
+still passes its USB probe. With `--health on` and `--wifi-iface IFACE`, the
+daemon also samples the AP every `--health-interval` (`--health-ap off`
+disables it), sending nothing to a DUT or the air:
+
+- `iw dev IFACE info` must succeed and say `type AP`.
+- Demand against supply: each grant of a unit with capability
+  `--health-ap-capability` (`wss-app`) is demand; an authorized station that
+  joined after it (`iw dev IFACE station dump`: authorized, joined `connected
+  time` ago) meets it. When `--health-ap-min-demand` (3) reservations granted
+  `--health-ap-grace` (4 min) or more ago are all unmet, the sample fails.
+  Stations still associated from before do not count, so an AP that keeps its
+  old stations but refuses new ones is caught.
+
+Samples use the same thresholds and flap rule as unit probes. A down AP
+suspends no unit: units that need it are withheld, a request only they could
+serve fails at once as rig-down naming the AP, and units that do not need it
+keep serving. The AP's state is `ap` in `/status` and `/health` (state changes
+are events for component `ap:IFACE`) and `hitl_ap_down{iface}` /
+`hitl_ap_health{iface,state}` in `/metrics`. A station joining after the failure
+began brings it back after `--health-resume-after` samples. Since a down AP gets
+no new demand to re-test it, one with no evidence either way for
+`--health-ap-window` (30 min) lapses back to ok, and the next grants re-test it.
+
 ### Wi-Fi station stats
 
 On a host that runs the DUTs' access point, `--wifi-iface IFACE` (plus optional
