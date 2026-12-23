@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fughilli/hitl-reserve/api"
 	"github.com/fughilli/hitl-reserve/runner"
 )
 
@@ -126,6 +127,53 @@ func TestUSBProbe(t *testing.T) {
 	delete(f.links, link)
 	if _, err := p.Probe(context.Background(), c); err == nil || !strings.Contains(err.Error(), "missing") {
 		t.Errorf("unplugged board: err=%v", err)
+	}
+}
+
+// A board whose USB descriptor rules out its catalog chip fails as wrong-chip
+// (train 1223-302: an ESP32-C3 under an esp32c6 entry), before the tty is opened,
+// and the tracker suspends it like any failing component.
+func TestUSBProbeWrongChip(t *testing.T) {
+	c3 := runner.BoardIdentity{Port: "3-2.2", Serial: "02:00:00:00:00:c3", VendorID: "303a", ProductID: "1001", BCDDevice: "0101"}
+	f := &fakeHost{
+		links:  map[string]string{link: "/dev/ttyACM5"},
+		boards: map[string]runner.BoardIdentity{link: c3},
+	}
+	p := f.prober(true, "linux")
+	c := board("c6-x", link)
+	c.Type, c.Capabilities = "esp32c6", []string{"flash", "chip:esp32c6"}
+	kind, err := p.Probe(context.Background(), c)
+	if kind != ProbeUSB || err == nil {
+		t.Fatalf("C3 under an esp32c6 entry: kind=%q err=%v", kind, err)
+	}
+	want := `wrong-chip: catalog says esp32c6, but the board at port 3-2.2 (serial "02:00:00:00:00:c3") reports USB-Serial-JTAG bcdDevice 0x0101, which only esp32c3/esp32s3 report`
+	if err.Error() != want {
+		t.Errorf("reason:\n got %s\nwant %s", err, want)
+	}
+	if len(f.calls) != 0 {
+		t.Errorf("a wrong chip's tty was touched: %v", f.calls)
+	}
+
+	th := DefaultThresholds
+	var rec Record
+	now := time.Unix(1798000000, 0)
+	for i := 0; i < th.SuspendAfter; i++ {
+		_, err := p.Probe(context.Background(), c)
+		rec = th.Observe(rec, ProbeUSB, err, now.Add(time.Duration(i)*15*time.Second))
+	}
+	if rec.State != api.HealthSuspended || !strings.HasPrefix(rec.Reason, ReasonWrongChip) {
+		t.Fatalf("after %d probes: %+v", th.SuspendAfter, rec)
+	}
+
+	// The same board under a C3 entry, and a C6 under the C6 entry, are fine.
+	c.Type, c.Capabilities = "esp32c3", []string{"chip:esp32c3"}
+	if _, err := p.Probe(context.Background(), c); err != nil {
+		t.Errorf("C3 under an esp32c3 entry: %v", err)
+	}
+	f.boards[link] = runner.BoardIdentity{Port: "1-2.2", Serial: "02:00:00:00:00:c6", VendorID: "303a", ProductID: "1001", BCDDevice: "0102"}
+	c.Type, c.Capabilities = "esp32c6", []string{"chip:esp32c6"}
+	if _, err := p.Probe(context.Background(), c); err != nil {
+		t.Errorf("C6 under an esp32c6 entry: %v", err)
 	}
 }
 

@@ -32,6 +32,10 @@ type BoardIdentity struct {
 	// Serial is the attached board's USB serial (an ESP32-C6's is its MAC); empty
 	// when the device reports none.
 	Serial string
+	// VendorID, ProductID and BCDDevice are the usb_device's descriptor fields as
+	// sysfs spells them (lower-case hex, e.g. "303a", "1001", "0102"); empty when
+	// unreadable (and on darwin). See DescriptorChips.
+	VendorID, ProductID, BCDDevice string
 }
 
 // probeBoard is ProbeBoard, a package var so tests can stand in a board.
@@ -60,12 +64,22 @@ func ProbeBoard(c Component) (BoardIdentity, bool) {
 			return BoardIdentity{DevicePath: host}, false
 		}
 		b := BoardIdentity{DevicePath: host, Port: portID}
-		if raw, err := os.ReadFile(filepath.Join(portDir, "serial")); err == nil {
-			b.Serial = strings.TrimSpace(string(raw))
-		}
+		b.Serial = readAttr(portDir, "serial")
+		b.VendorID = strings.ToLower(readAttr(portDir, "idVendor"))
+		b.ProductID = strings.ToLower(readAttr(portDir, "idProduct"))
+		b.BCDDevice = strings.ToLower(readAttr(portDir, "bcdDevice"))
 		return b, true
 	}
 	return BoardIdentity{}, false
+}
+
+// readAttr reads one sysfs attribute, trimmed; "" when it is unreadable.
+func readAttr(dir, name string) string {
+	raw, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
 }
 
 // USBPort returns the physical USB port id (e.g. "1-1.2") of the usb_device that
