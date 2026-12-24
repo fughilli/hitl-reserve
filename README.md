@@ -251,7 +251,30 @@ at a time, each within `--health-probe-timeout` (5 s):
 | iPhone on darwin (`HITL_IOS_UDID`) | its UDID is in the USB tree (`ioreg`, cached) |
 | USB tty board (`devices`) | the device link resolves, a board sits behind it, a `match_serial` pin matches, and the tty opens (`O_NONBLOCK`; never resets an ESP32 USB-Serial-JTAG board; `--health-serial-open=false` or component `"probe": "presence"` skips the open) |
 | darwin board (`usb_location`) | a board is at that location, `match_serial` matches (passive; never opens the port) |
-| network component | not probed by default (its tests may take it down on purpose); `"probe": "tcp"` connects to its address |
+| network component | `"probe": "tcp"` connects to its address. With `--health-ssh-key`, a network DUT whose unit type has `--health-ssh-checks` is checked over ssh (below). Otherwise not probed |
+
+**Network DUTs over ssh.** A Raspberry Pi DUT can be reachable and still
+broken: on 2026-12-23 one ledmapper Pi booted without wlan0 (its Wi-Fi
+firmware failed to load) and the other's Bluetooth address no longer matched
+the catalog, and both showed ok for 9 hours. With `--health-ssh-key KEY`, every
+`--health-ssh-interval` (2 min) the daemon resolves the component's address
+(`address`, else `HITL_DUT_ADDR`; `.local` through the host's NSS) and runs one
+read-only script over ssh (`HITL_DUT_SSH_USER`/`HITL_DUT_SSH_PORT`, default
+root/22, within `--health-ssh-timeout` 20 s). What it checks is per unit type,
+`--health-ssh-checks TYPE=CHECK,...` (default
+`led-mapper-pi=wlan0,ble-mac,svc:sbc-improv,svc:bluetooth,svc:sbc-led-driver,render-loop`):
+
+| Check | Passes when |
+| --- | --- |
+| `wlan0` | `/sys/class/net/wlan0` exists |
+| `ble-mac` | BlueZ hci0's `Address` property equals `HITL_DUT_BLE_MAC` (read over D-Bus: no scan, no HCI traffic) |
+| `svc:NAME` | `systemctl is-active NAME` is `active` |
+| `render-loop` | "render loop disabled" is not in this boot's journal |
+
+Failures (each named, e.g. `splanc-max-1.local: no wlan0 (Wi-Fi firmware not
+loaded?)`), an unreachable Pi and a name that does not resolve go through the
+usual streak and flap rules. A type with no checks, a missing key file or a
+missing `ssh` is not probed, never failed.
 
 A component held by an active reservation is never probed: the probe claims the
 component first, and nothing using it is granted while the probe runs. A

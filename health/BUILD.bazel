@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "monitor.go",
         "probe.go",
+        "sshprobe.go",
         "tracker.go",
     ],
     importpath = "github.com/fughilli/hitl-reserve/health",
@@ -19,6 +20,7 @@ go_test(
     name = "health_test",
     srcs = [
         "probe_test.go",
+        "sshprobe_test.go",
         "tracker_test.go",
     ],
     embed = [":health"],

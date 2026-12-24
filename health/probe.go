@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/fughilli/hitl-reserve/runner"
 )
@@ -60,6 +61,17 @@ type Prober struct {
 	// GOOS is the host OS ("darwin" enables the ioreg-based phone check).
 	GOOS string
 
+	// The ssh probe of network DUTs (sshprobe.go): off unless SSHKey is set and
+	// the component's type has checks.
+	SSHKey      string
+	SSHChecks   map[string]SSHChecks
+	SSHEvery    time.Duration
+	SSHTimeout  time.Duration
+	SSHRun      func(ctx context.Context, key, user, ip, port, script string) (string, error)
+	ResolveHost func(ctx context.Context, host string) (string, error)
+	Now         func() time.Time
+	lastSSH     map[string]time.Time
+
 	mu     sync.Mutex
 	warned map[string]bool
 }
@@ -75,6 +87,8 @@ func NewProber(serialOpen bool, goos string) *Prober {
 		SerialAttached: runner.USBSerialAttached,
 		Dial:           dialTCP,
 		GOOS:           goos,
+		SSHRun:         sshRun,
+		ResolveHost:    resolveHost,
 	}
 }
 
@@ -92,11 +106,16 @@ func (p *Prober) Kind(c runner.Component) string {
 		}
 		return ""
 	case c.Kind == "network":
-		// Opt-in only: a network DUT may be down on purpose (a test power-cycles or
-		// netboots it and recovers it itself), and suspending it would block the
-		// very test that brings it back.
+		// A network DUT's own tests may take its address down on purpose, so a TCP
+		// connect is opt-in ("probe": "tcp"); the ssh probe runs when the host has
+		// a key and checks for the component's type.
 		if c.Probe == "tcp" && c.Address != "" {
 			return ProbeNetwork
+		}
+		if _, ok := p.SSHChecks[c.Type]; ok && p.SSHKey != "" {
+			if _, host, _ := sshTarget(c); host != "" {
+				return ProbeSSH
+			}
 		}
 		return ""
 	case c.USBLocation != "":
@@ -119,6 +138,11 @@ func (p *Prober) Probe(ctx context.Context, c runner.Component) (string, error) 
 		err = p.ios(c)
 	case ProbeNetwork:
 		err = p.Dial(ctx, withPort(c.Address, "22"))
+	case ProbeSSH:
+		if !p.sshDue(c.Name) {
+			return "", nil // not due: nothing recorded this sweep
+		}
+		err = p.ssh(ctx, c)
 	case ProbeUSBLocation:
 		err = p.usbLocation(c)
 	case ProbeUSB:
@@ -350,4 +374,16 @@ func dialTCP(ctx context.Context, addr string) error {
 		return fmt.Errorf("connect %s: %v", addr, err)
 	}
 	return conn.Close()
+}
+
+// TimeoutFor is the bound on c's probe when it needs longer than the monitor's
+// default (an ssh round trip to a Pi); 0 = the default.
+func (p *Prober) TimeoutFor(c runner.Component) time.Duration {
+	if p.Kind(c) == ProbeSSH {
+		if p.SSHTimeout > 0 {
+			return p.SSHTimeout
+		}
+		return DefaultSSHTimeout
+	}
+	return 0
 }
