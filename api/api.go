@@ -146,7 +146,8 @@ func (s *Shape) Size() int {
 }
 
 // Scheduling classes, highest first. Classes only reorder the QUEUE: an active
-// reservation is never preempted, whatever arrives behind it. Lower classes AGE:
+// reservation is not preempted, whatever arrives behind it (the one exception is
+// the daemon's opt-in --dev-hold-limit for dev holds). Lower classes AGE:
 // a reservation of class C is ordered as though it had arrived AgingOffset(C)
 // later than it did, so a higher class can overtake it only by arriving within
 // that window — after it, the older reservation is ahead of every newcomer and

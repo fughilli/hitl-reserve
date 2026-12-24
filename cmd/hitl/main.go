@@ -103,7 +103,7 @@ func cmdReserve(args []string) error {
 			"on the owner's behalf); default $HITL_ACTOR or human")
 	priority := fs.String("priority", envOr("HITL_PRIORITY", api.PriorityDev),
 		"scheduling class: merge-queue (merge-critical CI), pr-ci, or dev (default $HITL_PRIORITY or dev). "+
-			"Classes reorder the queue only; an active reservation is never preempted.")
+			"Classes reorder the queue only; an active reservation is not preempted (unless the rig sets --dev-hold-limit, for dev).")
 	fs.Parse(args)
 	cmd := fs.Args()
 

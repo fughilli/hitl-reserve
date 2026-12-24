@@ -118,10 +118,23 @@ The queue is ordered by **virtual arrival** = arrival + the class's aging offset
 (FIFO within a class). A higher class overtakes a lower one only if it arrives
 within the lower one's offset, so CI goes first during a burst but can hold a dev
 reservation back by at most its offset plus the work already ahead of it; dev never
-starves. Classes only reorder the **queue**: an active reservation is never
-preempted. Aging was chosen over a reserved per-class share because it is
-work-conserving (no boards idle "for dev" outside bursts) and has one explicit bound
-per class.
+starves. Classes only reorder the **queue**: an active reservation is not
+preempted (but see `--dev-hold-limit` below). Aging was chosen over a reserved
+per-class share because it is work-conserving (no boards idle "for dev" outside
+bursts) and has one explicit bound per class.
+
+Two rules keep dev work from starving CI (`engine/devyield.go`):
+
+- **Backfill guard** (`--backfill-guard`, default `dev`). Admission skips a waiter
+  that cannot start yet (a 3-board shape with 2 boards free) and starts a later one
+  that can. A guarded class never does that onto a unit an *earlier, higher-class*
+  waiter could use, so a dev single cannot take the boards a queued CI shape is
+  waiting for. It still starts on units no such waiter needs, and once aging puts it
+  ahead of the CI waiter. `--backfill-guard=` turns it off.
+- **Dev hold limit** (`--dev-hold-limit`, default off). A dev hold that has run past
+  the limit is released when a CI reservation that has queued at least 10 min could
+  start on the units it frees; only the dev holds that request needs, and only when
+  freeing them is enough. Counted in `hitl_dev_yields_total`.
 
 A queued reservation (`GET /reservation/{id}`) reports `priority`, `position` (1 =
 next in line for its units; only waiters competing for the same units count),
