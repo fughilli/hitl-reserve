@@ -211,9 +211,13 @@ func (m *Manager) gateUnitsLocked(names []string) {
 	m.kickHealthLocked()
 }
 
-// unitWithheldLocked reports whether u may not be granted now: a component is
-// failing (suspect or suspended), being probed, or awaiting its post-release check.
+// unitWithheldLocked reports whether u may not be granted now: an operator hold
+// applies to it (hold.go), or a component is failing (suspect or suspended),
+// being probed, or awaiting its post-release check.
 func (m *Manager) unitWithheldLocked(u *runner.Unit) bool {
+	if m.unitHeldLocked(u) {
+		return true
+	}
 	if !m.healthOn {
 		return false
 	}
@@ -287,7 +291,7 @@ func (m *Manager) describeSuspendedLocked(u *runner.Unit) string {
 // able to serve one of its members, or nil when every member has some unit that
 // is not down (or none at all: that is BlockedNoUnit, a different failure).
 func (m *Manager) rigDownLocked(r *api.Reservation) []string {
-	if !m.healthOn {
+	if !m.healthOn && len(m.holds) == 0 {
 		return nil
 	}
 	mbs, ok := m.members[r.ID]
@@ -307,6 +311,8 @@ func (m *Manager) rigDownLocked(r *api.Reservation) []string {
 		var why []string
 		for _, u := range cands {
 			switch {
+			case m.unitHeldLocked(u):
+				why = append(why, describeHold(u.Name, m.holdForLocked(u)))
 			case m.unitSuspendedLocked(u):
 				why = append(why, m.describeSuspendedLocked(u))
 			case m.apBlocksLocked(u):
@@ -329,7 +335,7 @@ func (m *Manager) rigDownLocked(r *api.Reservation) []string {
 // could serve: state released, message "rig-down: ..." naming them. The snapshot
 // stays readable (GET /reservation/{id}) so the client reports the reason.
 func (m *Manager) failRigDownLocked() {
-	if !m.healthOn {
+	if !m.healthOn && len(m.holds) == 0 {
 		return
 	}
 	var doomed []*api.Reservation
@@ -344,7 +350,7 @@ func (m *Manager) failRigDownLocked() {
 		}
 	}
 	for i, r := range doomed {
-		msg := ReasonRigDown + "every unit on " + m.host + " that can serve this request is down by the host's health checks: " +
+		msg := ReasonRigDown + "every unit on " + m.host + " that can serve this request is down (health checks or operator hold): " +
 			strings.Join(whys[i], "; ")
 		log.Printf("health: reservation %s failed: %s", r.ID, msg)
 		v := m.viewLocked(r.ID)

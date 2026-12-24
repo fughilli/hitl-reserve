@@ -11,6 +11,9 @@ package main
 //	GET    /admin/limits    same
 //	PUT    /admin/limits    {max_concurrent, per_class:{TYPE:N}, replace, reason}
 //	DELETE /admin/limits    back to the flag defaults
+//	GET    /holds                 operator holds (open, like /status)
+//	PUT    /admin/holds/{unit}    {reason}: withhold the unit until removed
+//	DELETE /admin/holds/{unit}    remove the hold
 
 import (
 	"context"
@@ -107,4 +110,41 @@ func adminRoutes(ctx context.Context, mux *http.ServeMux, mgr *engine.Manager, t
 	mux.HandleFunc("DELETE /admin/limits", adminAuth(token, func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, mgr.ResetLimits(ctx, adminActor(r)))
 	}))
+
+	// Operator holds (engine/hold.go): take a unit out of service by hand, with a
+	// reason; probes never put it back.
+	mux.HandleFunc("GET /holds", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, http.StatusOK, mgr.Holds()) })
+	mux.HandleFunc("PUT /admin/holds/{unit}", adminAuth(token, func(w http.ResponseWriter, r *http.Request) {
+		var req api.HoldRequest
+		dec := json.NewDecoder(io.LimitReader(r.Body, 1<<16))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid body: "+err.Error())
+			return
+		}
+		h, err := mgr.PlaceHold(ctx, r.PathValue("unit"), req.Reason, adminActor(r))
+		if err != nil {
+			writeErr(w, holdStatus(err), err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, h)
+	}))
+	mux.HandleFunc("DELETE /admin/holds/{unit}", adminAuth(token, func(w http.ResponseWriter, r *http.Request) {
+		h, err := mgr.RemoveHold(ctx, r.PathValue("unit"), adminActor(r))
+		if err != nil {
+			writeErr(w, holdStatus(err), err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, h)
+	}))
+}
+
+func holdStatus(err error) int {
+	switch {
+	case errors.Is(err, engine.ErrBadHold):
+		return http.StatusBadRequest
+	case errors.Is(err, engine.ErrUnknownUnit), errors.Is(err, engine.ErrNoHold):
+		return http.StatusNotFound
+	}
+	return http.StatusInternalServerError
 }
