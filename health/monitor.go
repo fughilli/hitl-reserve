@@ -53,7 +53,15 @@ func (m *Monitor) Sweep(ctx context.Context) int {
 		if !ok {
 			continue
 		}
-		pctx, cancel := context.WithTimeout(ctx, timeout)
+		t := timeout
+		if tf, ok := m.Checker.(interface {
+			TimeoutFor(runner.Component) time.Duration
+		}); ok {
+			if d := tf.TimeoutFor(c); d > 0 {
+				t = d
+			}
+		}
+		pctx, cancel := context.WithTimeout(ctx, t)
 		kind, err := m.Checker.Probe(pctx, c)
 		cancel()
 		m.Target.EndProbe(ctx, name, kind, err)
