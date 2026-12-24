@@ -88,3 +88,56 @@ func TestAdminLimitsAuthAndApply(t *testing.T) {
 		t.Fatalf("disabled admin: %d", r.StatusCode)
 	}
 }
+
+func TestAdminHolds(t *testing.T) {
+	dir := t.TempDir()
+	tok, err := loadAdminToken(filepath.Join(dir, "admin-token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := engine.New("rig", time.Hour, noopRunner{}, engine.WithStateDir(dir),
+		engine.WithUnits([]runner.Unit{{Name: "a", Type: "esp32c6"}, {Name: "b", Type: "esp32c6"}}))
+	srv := httptest.NewServer(routes(context.Background(), mgr, shared.NewRegistry(), "ws", identity.New(identity.ModeNone), nil, tok))
+	defer srv.Close()
+	code := func(method, path, token, body string) int {
+		r, _ := doReq(t, method, srv.URL+path, token, body)
+		return r.StatusCode
+	}
+	if c := code("PUT", "/admin/holds/a", "", `{"reason":"acks"}`); c != http.StatusUnauthorized {
+		t.Fatalf("no token: %d", c)
+	}
+	if c := code("PUT", "/admin/holds/a", tok, `{}`); c != http.StatusBadRequest {
+		t.Fatalf("no reason: %d", c)
+	}
+	if c := code("PUT", "/admin/holds/a", tok, `{"reason":"x","bogus":1}`); c != http.StatusBadRequest {
+		t.Fatalf("unknown field: %d", c)
+	}
+	if c := code("PUT", "/admin/holds/zz", tok, `{"reason":"x"}`); c != http.StatusNotFound {
+		t.Fatalf("unknown unit: %d", c)
+	}
+	if c := code("PUT", "/admin/holds/a", tok, `{"reason":"acks fail"}`); c != http.StatusOK {
+		t.Fatalf("put: %d", c)
+	}
+	resp, err := http.Get(srv.URL + "/holds")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hs []api.UnitHold
+	_ = json.NewDecoder(resp.Body).Decode(&hs)
+	resp.Body.Close()
+	if len(hs) != 1 || hs[0].Unit != "a" || hs[0].Reason != "acks fail" || !strings.HasPrefix(hs[0].SetBy, "tester") {
+		t.Fatalf("GET /holds: %+v", hs)
+	}
+	if st := mgr.Status(); strings.Join(st.HeldUnits, ",") != "a" || st.FreeUnits != 1 {
+		t.Fatalf("status: held %v free %d", st.HeldUnits, st.FreeUnits)
+	}
+	if c := code("DELETE", "/admin/holds/a", "wrong", ""); c != http.StatusUnauthorized {
+		t.Fatalf("delete bad token: %d", c)
+	}
+	if c := code("DELETE", "/admin/holds/a", tok, ""); c != http.StatusOK {
+		t.Fatalf("delete: %d", c)
+	}
+	if c := code("DELETE", "/admin/holds/a", tok, ""); c != http.StatusNotFound {
+		t.Fatalf("delete again: %d", c)
+	}
+}

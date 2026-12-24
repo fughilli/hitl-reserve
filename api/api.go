@@ -386,6 +386,25 @@ type UnitStatus struct {
 	// Health is the unit's health (its worst component's); nil when the host runs
 	// no health checks. A unit whose Health.State is not HealthOK is never granted.
 	Health *UnitHealth `json:"health,omitempty"`
+	// Hold is the operator hold that withholds this unit: one placed on the unit
+	// itself, or on a unit it shares a component with (Hold.Unit names which).
+	// nil when no hold applies. A held unit is never granted, whatever its health.
+	Hold *UnitHold `json:"hold,omitempty"`
+}
+
+// UnitHold is an operator's hold on a unit (PUT /admin/holds/{unit}): the unit is
+// withheld from every grant until an operator removes the hold. Probes never
+// remove it. It persists across daemon restarts and redeploys.
+type UnitHold struct {
+	Unit   string    `json:"unit"`
+	Reason string    `json:"reason"`
+	SetBy  string    `json:"set_by,omitempty"`
+	SetAt  time.Time `json:"set_at"`
+}
+
+// HoldRequest is the body of PUT /admin/holds/{unit}. Reason is required.
+type HoldRequest struct {
+	Reason string `json:"reason"`
 }
 
 // DomainInfo describes one colocation domain: a named set of units that share a
@@ -444,6 +463,9 @@ type Status struct {
 	// SuspendedUnits names the units the host's health checks have suspended
 	// (each unit's Health says why and since when). Never granted.
 	SuspendedUnits []string `json:"suspended_units,omitempty"`
+	// HeldUnits names the units an operator hold withholds (each unit's Hold says
+	// why, by whom and since when). Never granted.
+	HeldUnits []string `json:"held_units,omitempty"`
 	// AP is the host's provisioning Wi-Fi AP's health (Component = its
 	// interface, Probe "ap"); nil when the host does not check it. State
 	// HealthSuspended means the AP is down: no unit is suspended, but a request
