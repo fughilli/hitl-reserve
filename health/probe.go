@@ -285,11 +285,22 @@ func (p *Prober) usb(ctx context.Context, c runner.Component) error {
 	return nil
 }
 
-// matchIdentity checks the cheap, passive identity: a component pinned to one
-// board (MatchSerial) must find that board's serial at its port.
+// ReasonWrongChip prefixes the failure of a board whose USB descriptor rules out
+// the chip its catalog entry names (an ESP32-C3 typed esp32c6, say). The board is
+// suspended like any other failing component; the reason says why.
+const ReasonWrongChip = "wrong-chip: "
+
+// matchIdentity checks the cheap, passive identity (sysfs only, nothing sent to
+// the board): a component pinned to one board (MatchSerial) must find that
+// board's serial at its port, and the board's USB descriptor must not rule out
+// the chip the catalog names (runner.WrongChip).
 func matchIdentity(c runner.Component, b runner.BoardIdentity) error {
 	if c.MatchSerial != "" && !runner.SameSerial(b.Serial, c.MatchSerial) {
 		return fmt.Errorf("board at port %s is serial %q, catalog pins %q", b.Port, b.Serial, c.MatchSerial)
+	}
+	if wrong, allowed := runner.WrongChip(c, b); wrong {
+		return fmt.Errorf("%scatalog says %s, but the board at port %s (serial %q) reports USB-Serial-JTAG bcdDevice 0x%s, which only %s report",
+			ReasonWrongChip, runner.CatalogChip(c), b.Port, b.Serial, b.BCDDevice, strings.Join(allowed, "/"))
 	}
 	return nil
 }

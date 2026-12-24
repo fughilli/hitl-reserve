@@ -249,9 +249,21 @@ at a time, each within `--health-probe-timeout` (5 s):
 | --- | --- |
 | Android phone (`HITL_ANDROID_SERIAL` env) | the host's running adb server (the component's `ADB_SERVER_SOCKET`, else `127.0.0.1:5037`) says the serial is `device`. The probe uses the adb host protocol and never starts a server, because a server started by the daemon would hold an adb key the phones never authorised |
 | iPhone on darwin (`HITL_IOS_UDID`) | its UDID is in the USB tree (`ioreg`, cached) |
-| USB tty board (`devices`) | the device link resolves, a board sits behind it, a `match_serial` pin matches, and the tty opens (`O_NONBLOCK`; never resets an ESP32 USB-Serial-JTAG board; `--health-serial-open=false` or component `"probe": "presence"` skips the open) |
+| USB tty board (`devices`) | the device link resolves, a board sits behind it, a `match_serial` pin matches, the board's USB descriptor does not rule out the catalog's chip (see below), and the tty opens (`O_NONBLOCK`; never resets an ESP32 USB-Serial-JTAG board; `--health-serial-open=false` or component `"probe": "presence"` skips the open) |
 | darwin board (`usb_location`) | a board is at that location, `match_serial` matches (passive; never opens the port) |
 | network component | not probed by default (its tests may take it down on purpose); `"probe": "tcp"` connects to its address |
+
+**Chip identity.** Every Espressif chip with a built-in USB-Serial-JTAG
+enumerates as `303a:1001`, so a board can sit under the wrong chip type (an
+ESP32-C3 discovered as `esp32c6`) and only fail when esptool refuses it. The USB
+probe also reads the controller's `bcdDevice` from sysfs (nothing is sent to the
+board): `0x0101` is an ESP32-C3/S3, `0x0102` an ESP32-C6/C5/H2 (measured on the
+fleet). When it rules out the component's chip (its `chip:` capability, else its
+`esp32…` type), the probe fails with `wrong-chip: catalog says esp32c6, but the
+board at port … reports USB-Serial-JTAG bcdDevice 0x0101, which only
+esp32c3/esp32s3 report`, and the unit is suspended like any failing one. A chip
+or board the table does not know (a C5 vs a C6 share `0x0102`; a CH343 bridge
+says nothing) is not judged.
 
 A component held by an active reservation is never probed: the probe claims the
 component first, and nothing using it is granted while the probe runs. A

@@ -4,6 +4,7 @@ go_library(
     name = "runner",
     srcs = [
         "boardid.go",
+        "chipid.go",
         "darwin.go",
         "netfwd.go",
         "podman.go",
@@ -22,6 +23,7 @@ go_test(
     srcs = [
         "adopt_test.go",
         "boardid_test.go",
+        "chipid_test.go",
         "darwin_test.go",
         "netfwd_test.go",
         "podman_test.go",
