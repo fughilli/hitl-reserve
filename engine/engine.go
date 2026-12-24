@@ -190,6 +190,13 @@ type Manager struct {
 	cAPDowns   uint64
 	// apNoToolWarned: the AP could not be read for a missing tool (logged once).
 	apNoToolWarned bool
+
+	// Dev yields to CI (devyield.go): the classes that may not backfill past a
+	// higher-class waiter, the dev hold limit while CI waits (0 = none), and how
+	// many dev holds that limit has released.
+	backfillGuard map[string]bool
+	devHoldLimit  time.Duration
+	cDevYields    uint64
 }
 
 // Option configures a Manager.
@@ -280,6 +287,7 @@ func New(host string, lease time.Duration, run runner.Runner, opts ...Option) *M
 	for k, v := range DefaultAging {
 		m.aging[k] = v
 	}
+	WithBackfillGuard(DefaultBackfillGuard)(m)
 	for k, v := range DefaultCapsClassAliases {
 		m.capsAlias[k] = v
 	}
@@ -594,6 +602,8 @@ func (m *Manager) signalDrainedLocked() {
 // ReapExpired releases every reservation whose lease has lapsed — active holders
 // (tearing their environment down) and queued waiters (dequeuing them) alike. Call
 // periodically. Sweeping the whole queue keeps a dead waiter from stranding a slot.
+// With a dev hold limit set, it then releases the over-limit dev holds a waiting
+// CI reservation needs (devyield.go).
 func (m *Manager) ReapExpired(ctx context.Context) {
 	m.mu.Lock()
 	now := m.now()
@@ -608,6 +618,7 @@ func (m *Manager) ReapExpired(ctx context.Context) {
 	for _, id := range expired {
 		_ = m.Release(ctx, id, reasonLeaseExpired)
 	}
+	m.yieldDevHolds(ctx)
 }
 
 // SyncUnits reconciles the live unit set to units — the hook discovery uses for
@@ -820,6 +831,7 @@ type MetricsSnapshot struct {
 	Releases      uint64
 	LeaseExpiries uint64
 	StartFailures uint64
+	DevYields     uint64 // dev holds released for waiting CI (devyield.go)
 	// HoldEnds / HoldsLost / BusyDropouts feed the concurrency advisor: active holds
 	// ended, those ended by lease expiry, and held units that dropped out of discovery.
 	HoldEnds     uint64
@@ -889,6 +901,7 @@ func (m *Manager) Metrics() MetricsSnapshot {
 		Releases:      m.cReleases,
 		LeaseExpiries: m.cLeaseExpiries,
 		StartFailures: m.cStartFailures,
+		DevYields:     m.cDevYields,
 		HoldEnds:      m.cHoldEnds,
 		HoldsLost:     m.cHoldsLost,
 		BusyDropouts:  m.cBusyDropouts,
@@ -1274,7 +1287,10 @@ func (m *Manager) nextAssignmentLocked() ([]*runner.Unit, *api.Reservation) {
 	// that can start now wins. With every reservation in one priority class this is
 	// plain admission order. A waiter blocked only by a unit-class cap, or a shape
 	// waiting for enough units at once, keeps its place and is skipped (no
-	// head-of-line blocking). Active reservations are never touched (no preemption).
+	// head-of-line blocking) — except that a guarded class (dev, by default) never
+	// skips ahead onto a unit an earlier higher-class waiter could use (devyield.go).
+	// Active reservations are never touched here (the opt-in dev hold limit in
+	// ReapExpired is the only place a live hold is ended).
 	// Units sharing a component with an active unit are unavailable too: one piece
 	// of hardware is never handed to two reservations at once.
 	held := m.heldComponentsLocked()
@@ -1285,6 +1301,9 @@ func (m *Manager) nextAssignmentLocked() ([]*runner.Unit, *api.Reservation) {
 		}
 	}
 	now := m.now()
+	// The waiters passed over so far (they could not start); a guarded class may
+	// not take a unit one of a higher class among them could use (devyield.go).
+	var earlier []*api.Reservation
 	for _, r := range m.queuedOrderLocked() {
 		// A waiter whose lease already lapsed has no client behind it: never start an
 		// environment for it (the reaper releases it). Without this a reap sweep
@@ -1295,13 +1314,15 @@ func (m *Manager) nextAssignmentLocked() ([]*runner.Unit, *api.Reservation) {
 		}
 		mbs := m.members[r.ID]
 		if m.maxConcurrent > 0 && len(busy)+len(mbs) > m.maxConcurrent {
+			earlier = append(earlier, r)
 			continue
 		}
 		// Best-fit: the free units with the fewest capabilities beyond what each
 		// member requires, so scarce over-provisioned units stay free for the work
 		// that needs them; for a shape, inside one colocation group.
 		a := m.assign(mbs, m.within[r.ID], free, classRoom)
-		if a == nil {
+		if a == nil || m.backfillBlockedLocked(r, a.units, earlier) {
+			earlier = append(earlier, r)
 			continue
 		}
 		out := make([]*runner.Unit, len(a.units))

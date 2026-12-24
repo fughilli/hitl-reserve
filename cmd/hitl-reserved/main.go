@@ -178,7 +178,9 @@ func main() {
 	var classCaps classCapFlag
 	flag.Var(&classCaps, "max-concurrent-class", "per-unit-class concurrency cap 'TYPE=N' (repeatable, or comma-separated), keyed by the unit type (e.g. esp32c6=2,led-mapper-pi=2). Layered under --max-concurrent: a class at its cap never idles another class's free units, and admission stays FIFO (within a class, strictly in order). Unlisted classes are bounded only by --max-concurrent.")
 	var aging agingFlag
-	flag.Var(&aging, "priority-aging", "per-class priority aging offset 'CLASS=DURATION' (repeatable, or comma-separated; classes pr-ci, dev). A queued reservation is ordered as though it arrived its class's offset later, so a higher class overtakes it only by arriving within that window — the bound on how long CI can keep a dev reservation waiting. Default pr-ci=20m,dev=60m. Active reservations are never preempted.")
+	flag.Var(&aging, "priority-aging", "per-class priority aging offset 'CLASS=DURATION' (repeatable, or comma-separated; classes pr-ci, dev). A queued reservation is ordered as though it arrived its class's offset later, so a higher class overtakes it only by arriving within that window — the bound on how long CI can keep a dev reservation waiting. Default pr-ci=20m,dev=60m. Active reservations are not preempted (unless --dev-hold-limit is set).")
+	backfillGuard := flag.String("backfill-guard", strings.Join(engine.DefaultBackfillGuard, ","), "comma-separated classes that may not start on a unit an EARLIER queued reservation of a higher class could use (they still start on units no such waiter needs, and once aging puts them ahead). Default dev: a dev request never takes the boards a waiting CI shape needs. Empty = off (plain greedy backfill).")
+	devHoldLimit := flag.Duration("dev-hold-limit", 0, "release a dev hold that has run this long when a CI reservation that has queued at least 10 min could start on the units it frees (only the dev holds that CI request needs, and only if freeing them is enough). 0 = off: active reservations are never ended while they heartbeat.")
 	var capsAliases classCapAliasFlag
 	flag.Var(&capsAliases, "caps-class-alias", "unit-type alias for the capacity metrics' caps_class label 'TYPE=NAME' (repeatable/comma-separated; defaults esp32c6=c6,esp32c3=c3,led-mapper-pi=pi). A unit with a logic-analyzer tap gets NAME-la.")
 	defaultHold := flag.Duration("eta-default-hold", engine.DefaultHold, "hold-time estimate for a unit type with no completed reservation yet (the ETA model's seed)")
@@ -336,6 +338,8 @@ func main() {
 		engine.WithMaxConcurrentPerClass(classCaps.m),
 		engine.WithStateDir(*stateDir),
 		engine.WithPriorityAging(aging.m),
+		engine.WithBackfillGuard(splitClasses(*backfillGuard)),
+		engine.WithDevHoldLimit(*devHoldLimit),
 		engine.WithDefaultHold(*defaultHold),
 		engine.WithCapsClassAliases(capsAliases.m),
 		engine.WithDomains(res.Domains, domainDefaults(*defaultDomains, res.DefaultDomains)),
@@ -984,6 +988,7 @@ func writeMetrics(w io.Writer, snap engine.MetricsSnapshot, host metrics.HostSta
 	mw.Counter("hitl_activations_total", "Reservations that became active since start.", float64(snap.Activations), l()...)
 	mw.Counter("hitl_releases_total", "Reservations ended (any reason) since start.", float64(snap.Releases), l()...)
 	mw.Counter("hitl_lease_expirations_total", "Reservations reaped for a lapsed lease since start.", float64(snap.LeaseExpiries), l()...)
+	mw.Counter("hitl_dev_yields_total", "Dev holds released for waiting CI under --dev-hold-limit since start.", float64(snap.DevYields), l()...)
 	mw.Counter("hitl_start_failures_total", "Environment start failures during reconcile since start.", float64(snap.StartFailures), l()...)
 	if snap.PlannerMode != "" {
 		mw.Gauge("hitl_planner_mode", "Planner mode (value 1 on the active mode's series).", 1, l(metrics.Label{Name: "mode", Value: snap.PlannerMode})...)
@@ -1075,4 +1080,15 @@ func initialDiscovery(ctx context.Context, sc unitScanner, s discovery.Syncer) {
 func checkResolved(res *catalog.Resolved) error {
 	_, err := discovery.ParseConfig(res.Discovery)
 	return err
+}
+
+// splitClasses parses --backfill-guard: comma-separated class names ("" = none).
+func splitClasses(v string) []string {
+	var out []string
+	for _, c := range strings.Split(v, ",") {
+		if c = strings.TrimSpace(c); c != "" {
+			out = append(out, c)
+		}
+	}
+	return out
 }

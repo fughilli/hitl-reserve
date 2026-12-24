@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "aphealth.go",
         "capacity.go",
+        "devyield.go",
         "domains.go",
         "engine.go",
         "health.go",
@@ -34,6 +35,7 @@ go_test(
         "boardid_status_test.go",
         "capacity_test.go",
         "class_cap_test.go",
+        "devyield_test.go",
         "domains_test.go",
         "engine_test.go",
         "health_counters_test.go",
