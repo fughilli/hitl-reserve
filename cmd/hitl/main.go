@@ -267,6 +267,17 @@ func cmdStatus(args []string) error {
 			byClass = " (" + strings.Join(parts, " ") + ")"
 		}
 		fmt.Printf("%s  host=%s workspace=%s  free=%d queued=%d%s%s\n", base, st.Host, st.Workspace, st.FreeUnits, st.QueueLength, byClass, maint)
+		if h := st.AP; h != nil && h.State != api.HealthOK {
+			label := strings.ToUpper(h.State)
+			if h.State == api.HealthSuspended {
+				label = "DOWN (rig-down for units that need it)"
+			}
+			line := fmt.Sprintf("  [AP %s] %s: %s", h.Component, label, h.Reason)
+			if h.Since != nil {
+				line += ", failing since " + h.Since.UTC().Format(time.RFC3339)
+			}
+			fmt.Println(line)
+		}
 		for _, u := range st.Units {
 			state := "free"
 			if u.Active != nil {

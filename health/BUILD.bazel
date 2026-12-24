@@ -3,6 +3,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "health",
     srcs = [
+        "ap.go",
         "monitor.go",
         "probe.go",
         "tracker.go",
@@ -12,12 +13,14 @@ go_library(
     deps = [
         "//api",
         "//runner",
+        "//wifi",
     ],
 )
 
 go_test(
     name = "health_test",
     srcs = [
+        "ap_test.go",
         "probe_test.go",
         "tracker_test.go",
     ],

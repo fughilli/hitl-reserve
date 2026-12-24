@@ -188,8 +188,9 @@ const (
 	// BlockedNoUnit: no unit on the host can ever serve this request (e.g. the pinned
 	// unit or every unit of the requested type has been unplugged).
 	BlockedNoUnit = "no-unit"
-	// BlockedSuspended: every unit that could serve this request is suspended by
-	// the host's own health checks (see UnitHealth). The daemon fails such a
+	// BlockedSuspended: every unit that could serve this request is down by the
+	// host's own health checks: suspended (see UnitHealth), or needing the host's
+	// provisioning AP while it is down (Status.AP). The daemon fails such a
 	// reservation at once (state released, Message "rig-down: ..." naming the
 	// units, their reasons and since when) rather than letting it wait.
 	BlockedSuspended = "suspended"
@@ -252,7 +253,10 @@ type HealthReport struct {
 	ResumeAfter    int                   `json:"resume_after"`  // consecutive passes to resume
 	Components     map[string]UnitHealth `json:"components"`
 	SuspendedUnits []string              `json:"suspended_units,omitempty"`
-	Events         []HealthEvent         `json:"events,omitempty"`
+	// AP is the provisioning AP's health (see Status.AP); its state changes are
+	// in Events as component "ap:IFACE".
+	AP     *UnitHealth   `json:"ap,omitempty"`
+	Events []HealthEvent `json:"events,omitempty"`
 }
 
 // Endpoint is where the holder connects once active. The reservation flow is
@@ -439,7 +443,12 @@ type Status struct {
 	// SuspendedUnits names the units the host's health checks have suspended
 	// (each unit's Health says why and since when). Never granted.
 	SuspendedUnits []string `json:"suspended_units,omitempty"`
-	QueueLength    int      `json:"queue_length"` // waiters not yet assigned a unit
+	// AP is the host's provisioning Wi-Fi AP's health (Component = its
+	// interface, Probe "ap"); nil when the host does not check it. State
+	// HealthSuspended means the AP is down: no unit is suspended, but a request
+	// only units needing the AP could serve fails as rig-down.
+	AP          *UnitHealth `json:"ap,omitempty"`
+	QueueLength int         `json:"queue_length"` // waiters not yet assigned a unit
 	// MaxConcurrent is the host-wide cap on concurrently-active reservations (0 =
 	// unlimited); MaxConcurrentPerClass the per-unit-class (unit type) caps layered
 	// under it. Informational, so a client can tell "queued behind a cap" from
