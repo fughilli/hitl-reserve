@@ -83,6 +83,9 @@ type PodmanRunner struct {
 	// usbSync holds each reservation's raw-USB refresher cancel func, keeping its
 	// private tree current across the boards' re-enumerations. Cancelled on Stop.
 	usbSync map[string]func()
+	// bound holds each environment's board bindings (boardbind.go), checked by
+	// CheckBoards. Dropped on Stop.
+	bound map[string]boundEnv
 }
 
 // NewPodman builds a PodmanRunner, filling defaults.
@@ -99,7 +102,7 @@ func NewPodman(cfg PodmanConfig) *PodmanRunner {
 	if cfg.Iptables == "" {
 		cfg.Iptables = findIptables()
 	}
-	return &PodmanRunner{cfg: cfg, usbSync: map[string]func(){}}
+	return &PodmanRunner{cfg: cfg, usbSync: map[string]func(){}, bound: map[string]boundEnv{}}
 }
 
 // containerName is deterministic per reservation so Stop/Cleanup can find it.
@@ -215,6 +218,12 @@ func (p *PodmanRunner) Start(ctx context.Context, id, owner, sshKey string, unit
 			}
 		}
 	}
+	// Tie the environment to the serial of each board behind its ttys, refusing a
+	// node that already belongs to another board (boardbind.go).
+	boards, err := bindBoards(unit)
+	if err != nil {
+		return nil, err
+	}
 	if len(addresses) == 1 {
 		env[p.cfg.AddressEnv] = addresses[0]
 	}
@@ -247,6 +256,7 @@ func (p *PodmanRunner) Start(ctx context.Context, id, owner, sshKey string, unit
 	if out, err := p.podmanRun(lctx, id, args); err != nil {
 		return nil, fmt.Errorf("start: %w (%s)", err, out)
 	}
+	p.bind(id, boundEnv{Unit: unit.Name, Boards: boards})
 	// The catalog's tty names (and the host by-id symlinks) as symlinks to the host
 	// kernel names. Best-effort: on failure the catalog paths stay plain nodes.
 	if script := linkScript(plan.links); script != "" {
@@ -380,6 +390,7 @@ func (p *PodmanRunner) stopUSBSync(id string) {
 
 func (p *PodmanRunner) Stop(ctx context.Context, id string) error {
 	p.stopUSBSync(id)
+	p.unbind(id)
 	name := containerName(id)
 	lctx, cancel := lifecycleCtx(ctx)
 	defer cancel()
@@ -447,6 +458,18 @@ func (p *PodmanRunner) Adopt(ctx context.Context, id string, unit Unit) error {
 	}
 	if len(f) > 1 && unit.Name != "" && f[1] != unit.Name {
 		return fmt.Errorf("container %s runs unit %s, not %s", name, f[1], unit.Name)
+	}
+	// Keep checking the boards it was granted: the bindings the earlier daemon
+	// saved, else (an environment from before bindings) the ones discovery
+	// promised, resolved now.
+	if b, ok := loadBindings(p.cfg.StateDir, id); ok {
+		p.mu.Lock()
+		p.bound[id] = b
+		p.mu.Unlock()
+	} else if boards, err := bindBoards(unit); err != nil {
+		return err
+	} else {
+		p.bind(id, boundEnv{Unit: unit.Name, Boards: boards})
 	}
 	destDir := filepath.Join(p.cfg.StateDir, id, "usb", "bus", "usb")
 	if _, err := os.Stat(destDir); err == nil {

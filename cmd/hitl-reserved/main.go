@@ -446,6 +446,22 @@ func main() {
 		log.Printf("health: off")
 	}
 
+	// Re-check every held board's USB serial each second: a re-enumeration can hand
+	// a held tty name to another board (runner/boardbind.go); the reservation is
+	// then cut and failed as rig-down before it touches the other board for long.
+	go func() {
+		t := time.NewTicker(time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				mgr.CheckBoards(ctx)
+			}
+		}
+	}()
+
 	// Reap expired leases periodically.
 	go func() {
 		t := time.NewTicker(15 * time.Second)
