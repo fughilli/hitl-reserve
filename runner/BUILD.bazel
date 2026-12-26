@@ -3,6 +3,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "runner",
     srcs = [
+        "boardbind.go",
         "boardid.go",
         "chipid.go",
         "darwin.go",
@@ -22,6 +23,7 @@ go_test(
     name = "runner_test",
     srcs = [
         "adopt_test.go",
+        "boardbind_test.go",
         "boardid_test.go",
         "chipid_test.go",
         "darwin_test.go",

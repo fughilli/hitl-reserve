@@ -445,11 +445,12 @@ type HealthCounters struct {
 	Enabled                                     bool
 	Probes, ProbeFailures, Suspensions, Resumes uint64
 	RigDownFailures                             uint64
+	BoardMismatches                             uint64
 }
 
 func (m *Manager) healthMetricsLocked() ([]UnitHealthMetric, HealthCounters) {
 	hc := HealthCounters{Enabled: m.healthOn, Probes: m.cProbes, ProbeFailures: m.cProbeFails,
-		Suspensions: m.cSuspensions, Resumes: m.cResumes, RigDownFailures: m.cRigDown}
+		Suspensions: m.cSuspensions, Resumes: m.cResumes, RigDownFailures: m.cRigDown, BoardMismatches: m.cBoardMismatch}
 	if !m.healthOn {
 		return nil, hc
 	}
