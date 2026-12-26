@@ -188,6 +188,28 @@ curl -X PUT -H "Authorization: Bearer $(cat /var/lib/hitl/admin-token)" \
   `/metrics` has `hitl_limit_max_concurrent`, `hitl_limit_class{unit_type}` and
   `hitl_active_units_class{unit_type}`.
 
+### Operator holds
+
+Health suspension is the probes' verdict and clears itself after a few passing
+probes. A board can pass every probe and still be bad (its radio drops ACKs, a
+strap is flaky). To take it out of service by hand:
+
+```
+curl -X PUT -H "Authorization: Bearer $(cat /var/lib/hitl/admin-token)" \
+  -d '{"reason":"mesh_txpower delivery 0.53-0.73, peers 0.96"}' http://HOST:8087/admin/holds/c6-abc123
+curl -X DELETE -H "Authorization: Bearer $(cat /var/lib/hitl/admin-token)" http://HOST:8087/admin/holds/c6-abc123
+```
+
+- A reason is required. The hold withholds the unit, and every unit that shares
+  a component with it, whether or not health checks are on.
+- Probes never remove it: only `DELETE /admin/holds/{unit}` does.
+- It persists in `<state-dir>/holds.json` across restarts and redeploys. A hold
+  that cannot be written is refused.
+- A running reservation on the unit is untouched; the unit is withheld once released.
+- It stays visible: `/status` shows each unit's `hold` and `held_units`, `GET /holds`
+  (open) lists them, and a queued request that only held or suspended units could
+  serve fails at once as rig-down, naming the hold and its reason.
+
 ### Suggested cap (advisory)
 
 With `--autocap=advisory` (the default; `off` disables it) the daemon samples

@@ -200,6 +200,9 @@ type Manager struct {
 	backfillGuard map[string]bool
 	devHoldLimit  time.Duration
 	cDevYields    uint64
+
+	// Operator holds (hold.go), keyed by unit name.
+	holds map[string]api.UnitHold
 }
 
 // Option configures a Manager.
@@ -286,6 +289,7 @@ func New(host string, lease time.Duration, run runner.Runner, opts ...Option) *M
 		missingBusy: map[string]bool{},
 		healthRecs:  map[string]health.Record{}, probing: map[string]bool{}, gate: map[string]bool{},
 		healthKick: make(chan struct{}, 1), ended: map[string]*api.Reservation{},
+		holds: map[string]api.UnitHold{},
 	}
 	for k, v := range DefaultAging {
 		m.aging[k] = v
@@ -304,6 +308,7 @@ func New(host string, lease time.Duration, run runner.Runner, opts ...Option) *M
 	}
 	m.loadLimits()
 	m.loadHealth()
+	m.loadHolds()
 	m.loadQueue()
 	// Persisted cordon: if the marker survives from a previous run, start cordoned so
 	// a maintenance window holds across the restart it was taken for.
@@ -752,6 +757,7 @@ func (m *Manager) Status() api.Status {
 			Active:       holders[u.Name],
 			Domains:      m.domains.Closure(u.Domains),
 			Health:       m.unitHealthLocked(u),
+			Hold:         m.holdForLocked(u),
 		}
 		if us.Active == nil {
 			us.BlockedBy = blockedBy(u, held)
@@ -782,6 +788,7 @@ func (m *Manager) Status() api.Status {
 		}
 	}
 	s.SuspendedUnits = m.suspendedUnitsLocked()
+	s.HeldUnits = m.heldUnitsLocked()
 	s.AP = m.apViewLocked()
 	return s
 }
