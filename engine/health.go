@@ -322,6 +322,38 @@ func (m *Manager) rigDownLocked(r *api.Reservation) []string {
 			return why
 		}
 	}
+	// A gang also needs enough units at once: when the units that could serve one of
+	// its members, minus the down ones, are fewer than its members, it can never
+	// start (rig-2, 2026-12-26: a 4-board gang with one of its 4 C6s off the bus).
+	// Counted without colocation constraints, so this only ever under-reports.
+	if len(mbs) > 1 {
+		var up int
+		var why []string
+		for i := range m.units {
+			u := &m.units[i]
+			serves := false
+			for _, mb := range mbs {
+				if memberServes(u, mb) {
+					serves = true
+					break
+				}
+			}
+			if !serves {
+				continue
+			}
+			switch {
+			case m.unitSuspendedLocked(u):
+				why = append(why, m.describeSuspendedLocked(u))
+			case m.apBlocksLocked(u):
+				why = append(why, m.describeAPDownLocked(u))
+			default:
+				up++
+			}
+		}
+		if why != nil && up < len(mbs) {
+			return append([]string{fmt.Sprintf("a %d-unit request with %d units up", len(mbs), up)}, why...)
+		}
+	}
 	return nil
 }
 
