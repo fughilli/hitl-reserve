@@ -181,6 +181,9 @@ type Manager struct {
 	cSuspensions uint64
 	cResumes     uint64
 	cRigDown     uint64
+	// cBoardMismatch counts reservations failed because a granted board's tty
+	// belonged to another board (boardbind.go).
+	cBoardMismatch uint64
 
 	// The provisioning AP's health (aphealth.go): nil when the check is off.
 	ap         *health.APWatch
@@ -1199,6 +1202,7 @@ func (m *Manager) reconcileLocked(ctx context.Context) {
 			m.cStartFailures++
 			m.addBusyLocked(failedOn, head.Priority, OutcomeStartFailed, m.now().Sub(t0))
 			head.Message = "failed to start environment: " + startErr.Error()
+			m.recordStartMismatchLocked(head, startErr)
 			m.removeLocked(head.ID)
 			continue
 		}

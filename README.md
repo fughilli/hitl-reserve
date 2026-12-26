@@ -472,6 +472,17 @@ The catalog is declarative JSON. The four hardware scenarios in one file:
   On macOS (darwin runner, no device passthrough) key the component by its IOKit
   port instead: `"usb_location": "0x01120000"` (the `locationID` / `@…` suffix in
   `ioreg -p IOUSB -l`); the serial at that location is probed the same way.
+- **Board binding.** Every reservation is tied to the USB serial of each board it
+  was granted, not to the tty name it was handed: the serial promised by
+  `match_serial`, else the board's `HITL_ADAPTER_SERIAL` from discovery, else the
+  board seen at start. It is checked at start and then every second while the
+  reservation is active. A tty that is absent or mid-enumeration (a board resetting
+  during a flash) is fine. A tty that now belongs to a board with another serial
+  (a hub glitch re-enumerated two boards and the kernel gave the name to the
+  neighbour) cuts the environment at once (SIGKILL) and fails the reservation as
+  rig-down, naming both serials; it never carries on with the other board
+  (`hitl_board_mismatch_failures_total`). Bindings are saved with the environment,
+  so a restarted daemon keeps checking them.
 - **`pin_only`** keeps scarce/fragile units (e.g. the one network device) out of
   bare "any unit" / capability-only requests; reach them with `--unit`/`--type`.
 - **`discovery`** layers runtime-detected units on top of the static catalog: USB
