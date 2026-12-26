@@ -77,4 +77,5 @@ func writeHealthMetrics(mw *metrics.Writer, snap engine.MetricsSnapshot, l func(
 		mw.Counter("hitl_ap_downs_total", "Times the provisioning AP went down.", float64(ap.DownCount), apL()...)
 	}
 	mw.Counter("hitl_health_rigdown_failures_total", "Reservations failed as rig-down because only down units (suspended, or needing a down AP) could serve them.", float64(hc.RigDownFailures), l()...)
+	mw.Counter("hitl_board_mismatch_failures_total", "Reservations failed as rig-down because a granted board's tty belonged to another board (a re-enumeration moved the name, or it already had at start).", float64(hc.BoardMismatches), l()...)
 }
