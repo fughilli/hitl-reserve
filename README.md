@@ -488,7 +488,16 @@ The catalog is declarative JSON. The four hardware scenarios in one file:
   keeps a unit's name on its port, so a board swapped there inherits the unit (and
   anything wired to the port). A board on an unlisted port keeps its serial-derived
   name; `HITL_ADAPTER_SERIAL` is always the attached board's serial, and
-  `chip_overrides` stay keyed by serial.
+  `chip_overrides` stay keyed by serial. The ports in `port_names` are the bench's
+  **known boards** ([`discovery/known.go`](discovery/known.go)): one that leaves the
+  bus stays a unit (a port with no board since the daemon started gets a placeholder
+  unit), so the health checks suspend it ("device ... missing") and it shows in
+  `/health`, the CI verdict and as rig-down for a request only it could serve,
+  instead of quietly becoming less capacity. And an Espressif board (vendor `303a`)
+  left on a known port in the kernel's unconfigured state ("can't set config #1,
+  error -71") is configured again through sysfs, at most 3 times per episode, 20 s
+  apart, each attempt logged. No other USB device and no unlisted port is touched.
+  A host without health checks would grant such a unit and fail at container start.
 - **`domains`** declares colocation: which units share a physical environment (a
   rig's AP, a conducted RF matrix, a rack), as a tree of named domains with a `kind`
   and a `parent`, usually the same block in every host's catalog. A unit lists its

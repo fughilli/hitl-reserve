@@ -2,7 +2,10 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "discovery",
-    srcs = ["discovery.go"],
+    srcs = [
+        "discovery.go",
+        "known.go",
+    ],
     importpath = "github.com/fughilli/hitl-reserve/discovery",
     visibility = ["//visibility:public"],
     deps = ["//runner"],
@@ -12,6 +15,7 @@ go_test(
     name = "discovery_test",
     srcs = [
         "discovery_test.go",
+        "known_test.go",
         "portkey_test.go",
     ],
     embed = [":discovery"],

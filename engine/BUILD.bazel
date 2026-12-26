@@ -43,6 +43,7 @@ go_test(
         "lease_test.go",
         "limits_test.go",
         "maintenance_test.go",
+        "missing_board_test.go",
         "plan_test.go",
         "priority_test.go",
         "provision_test.go",

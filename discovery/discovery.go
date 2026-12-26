@@ -244,6 +244,11 @@ type Monitor struct {
 	// a later read is malformed, so a bad edit never disturbs the USB units).
 	seededLast     map[string]runner.Unit
 	seededLastGood []runner.Unit
+	// Known boards (known.go): when the monitor started, which known boards are
+	// missing (since when), and each known port's reconfigure attempts.
+	started      time.Time
+	missingSince map[string]time.Time
+	reconfig     map[string]reconfigState
 }
 
 // NewMonitor builds a Monitor. typeCaps supplies a discovered board's capabilities
@@ -256,7 +261,8 @@ func NewMonitor(cfg Config, typeCaps func(string) []string, enrich func(*runner.
 	return &Monitor{
 		cfg: cfg, typeCaps: typeCaps, enrich: enrich, now: time.Now,
 		last: map[string]runner.Unit{}, seen: map[string]time.Time{},
-		seededLast: map[string]runner.Unit{},
+		seededLast:   map[string]runner.Unit{},
+		missingSince: map[string]time.Time{}, reconfig: map[string]reconfigState{},
 	}
 }
 
@@ -293,6 +299,9 @@ func (m *Monitor) scanUSB() ([]runner.Unit, error) {
 	}
 	boards := boardsFromByID(matches, m.cfg)
 	now := m.now()
+	if m.started.IsZero() {
+		m.started = now
+	}
 
 	used := map[int]bool{}
 	for _, u := range m.last {
@@ -302,6 +311,7 @@ func (m *Monitor) scanUSB() ([]runner.Unit, error) {
 	for _, b := range boards {
 		present[b.name] = true
 		m.seen[b.name] = now
+		m.present(b.name, now)
 		if prev, ok := m.last[b.name]; ok {
 			// Known board: keep its sticky port + device spec, but re-derive caps
 			// (an enrich source like a channel-map may have changed since first sight).
@@ -323,10 +333,15 @@ func (m *Monitor) scanUSB() ([]runner.Unit, error) {
 			continue
 		}
 		if now.Sub(m.seen[name]) > retention {
+			if m.keepKnown(name, m.seen[name]) {
+				continue // a known board: kept, so its loss is reported (known.go)
+			}
 			delete(m.last, name)
 			delete(m.seen, name)
 		}
 	}
+	m.placeholders(now, used)
+	m.reconfigure(now)
 
 	out := make([]runner.Unit, 0, len(m.last))
 	for _, u := range m.last {
