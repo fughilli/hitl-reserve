@@ -299,3 +299,75 @@ func TestStatusAdvertisesQuote(t *testing.T) {
 		t.Fatalf("features = %v", f)
 	}
 }
+
+// rig-2, 2026-12-26 (train 1226-462): 3-board gangs waited 104 min on a 4-board rig with
+// a 5-min reserve while 59 younger jobs started on their boards. A binding slot only
+// reserved [start, end): each board that freed before the slot's start (the last
+// running hold's EXPECTED end) was a hole a younger job could take if its estimate
+// fitted, and any of those that overran pushed the slot back. Once a gang has waited
+// reserve_after, every board of its slot is held from the moment it frees up.
+func TestPlannerWaitedGangHoldsBoardsAsTheyFree(t *testing.T) {
+	type result struct {
+		youngStarted bool
+		gangWait     time.Duration
+	}
+	run := func(fixed bool) result {
+		clk := newSimClock()
+		m := New("h", 4*time.Hour, newFakeRunner(), WithUnits(three()), WithClock(clk.now), plannerOn(5*time.Minute))
+		if !fixed {
+			m.planCfg.HoldNoBoards = true // the old rule, for contrast
+		}
+		ctx := context.Background()
+		// The three boards free one at a time: +2, +4 and +10 min (estimates exact).
+		// Pinned, so each hold learns under its own shape key and the estimates stay
+		// as declared.
+		pin := func(owner, unit string, secs int) *api.Reservation {
+			r := req(owner)
+			r.Unit = unit
+			return m.Reserve(ctx, expect(r, secs))
+		}
+		a := pin("a", "u0", 120)
+		b := pin("b", "u1", 240)
+		c := pin("c", "u2", 600)
+		g := m.Reserve(ctx, expect(gang("mesh_apply_at_skew", 3, ""), 330))
+		created := clk.now()
+		// u-a frees at +2 min; the gang has not waited reserve_after yet.
+		clk.advance(2 * time.Minute)
+		_ = m.Release(ctx, a.ID, "done")
+		// u-b frees at +6 min (b overran); the gang has now waited 6 min > 5 min.
+		clk.advance(4 * time.Minute)
+		_ = m.Release(ctx, b.ID, "done")
+		// A younger single whose 3-min estimate fits before the gang's slot (+10).
+		y := m.Reserve(ctx, expect(req("young"), 180))
+		res := result{}
+		if v, _ := m.Get(y.ID); v.State == api.StateActive {
+			res.youngStarted = true
+		}
+		// c ends on time at +10; the young job (if it started) overruns to +13.
+		clk.advance(4 * time.Minute)
+		_ = m.Release(ctx, c.ID, "done")
+		m.Replan(ctx)
+		if v, _ := m.Get(g.ID); v.State == api.StateActive {
+			res.gangWait = clk.now().Sub(created)
+			return res
+		}
+		clk.advance(3 * time.Minute)
+		_ = m.Release(ctx, y.ID, "done")
+		m.Replan(ctx)
+		if v, _ := m.Get(g.ID); v.State == api.StateActive {
+			res.gangWait = clk.now().Sub(created)
+		}
+		return res
+	}
+	old := run(false)
+	if !old.youngStarted || old.gangWait != 13*time.Minute {
+		t.Fatalf("contrast (old rule): want the young job to backfill and the gang to start at +13 min, got %+v", old)
+	}
+	got := run(true)
+	if got.youngStarted {
+		t.Fatal("a board the waited gang's slot needs went to a younger job")
+	}
+	if got.gangWait != 10*time.Minute {
+		t.Fatalf("waited gang should start the moment its last board frees (+10 min), got %s", got.gangWait)
+	}
+}

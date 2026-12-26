@@ -52,6 +52,7 @@ type PlannerConfig struct {
 	ReserveAfter  time.Duration // wait before a reservation's slot is binding (0 = at once)
 	ScarcePenalty time.Duration // later start a non-scarce job accepts to spare a scarce unit
 	ScarceAlways  bool          // charge the penalty for any scarce unit, not only when queued work needs it
+	HoldNoBoards  bool          // pre-2026-12-26 rule: a waited gang reserves only its slot, not its boards as they free (tests/schedsim contrast)
 }
 
 // WithPlanner sets the planner mode and tuning (default: off).
@@ -397,8 +398,19 @@ func (m *Manager) planAtLocked(now time.Time, extra *api.Reservation) []plannedS
 			// A non-binding reservation only takes a slot that starts now; otherwise
 			// its slot is an ETA and does not block anyone.
 			if (binding || startsNow) && !isQuote {
+				// A gang that has waited past ReserveAfter holds its boards from now,
+				// as each one frees up, instead of only from its slot's start: with
+				// the slot after the last running hold's EXPECTED end, every freed
+				// board used to look like a hole a short job could fill, and each of
+				// those that overran pushed the slot back (rig-2, 2026-12-26: two
+				// 3-board gangs waited 104 min while 59 younger singles started on
+				// their boards).
+				from := ps.start
+				if !m.planCfg.HoldNoBoards && holdsBoards(r, len(mbs), now, m.planCfg.ReserveAfter) {
+					from = now
+				}
 				for _, i := range best.units {
-					occupy(i, ps.start, ps.end)
+					occupy(i, from, ps.end)
 				}
 				if startsNow {
 					for _, i := range best.units {
@@ -436,6 +448,13 @@ func (m *Manager) planAtLocked(now time.Time, extra *api.Reservation) []plannedS
 		}
 	}
 	return out
+}
+
+// holdsBoards: a queued gang (more than one member) that has waited ReserveAfter
+// keeps each board of its slot from the moment it is free. ReserveAfter 0 (slots
+// binding at once) keeps plain conservative backfill.
+func holdsBoards(r *api.Reservation, members int, now time.Time, after time.Duration) bool {
+	return members > 1 && after > 0 && now.Sub(r.CreatedAt) >= after
 }
 
 // assignScarce is assign() preferring units that waste no capability in spare:
