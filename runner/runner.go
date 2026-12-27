@@ -110,6 +110,14 @@ type Runner interface {
 	Cleanup(ctx context.Context) error
 }
 
+// SessionSharer is implemented by a Runner that cannot tell two environments of the
+// same ssh key apart. The units of a shaped reservation all carry their holder's one
+// key, so on such a host every member would land in the first unit's environment and
+// drive its board; the engine refuses those requests.
+type SessionSharer interface {
+	SharesSessionByKey() bool
+}
+
 // Adopter is implemented by a Runner whose environments outlive the daemon, so a
 // restarted daemon (a redeploy) can take back the reservations that were running
 // instead of tearing them down.

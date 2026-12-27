@@ -73,6 +73,10 @@ func NewDarwin(cfg DarwinConfig) *DarwinRunner {
 	return &DarwinRunner{cfg: cfg}
 }
 
+// SharesSessionByKey: sshd takes the environment from the first authorized_keys line
+// that matches the key, so units reserved with one key are indistinguishable.
+func (d *DarwinRunner) SharesSessionByKey() bool { return true }
+
 func (d *DarwinRunner) resDir() string { return filepath.Join(d.cfg.StateDir, "res") }
 
 // Start authorizes the holder's key (env-scoped to the unit) by writing its

@@ -145,3 +145,10 @@ func TestDarwinAuthLineNoEnvIsBareKey(t *testing.T) {
 		t.Errorf("authLine(no env) = %q, want the trimmed bare key", got)
 	}
 }
+
+func TestDarwinTellsSessionsApartByKeyOnly(t *testing.T) {
+	var r Runner = NewDarwin(DarwinConfig{StateDir: t.TempDir()})
+	if s, ok := r.(SessionSharer); !ok || !s.SharesSessionByKey() {
+		t.Fatal("the engine must know that a Mac cannot separate units of one key")
+	}
+}
