@@ -29,7 +29,25 @@ func WithAPHealth(w *health.APWatch, needCap string) Option {
 			needCap = DefaultAPCapability
 		}
 		m.ap, m.apCap = w, needCap
+		w.Alive = m.apGrantAliveLocked
 	}
+}
+
+// apClientSilentAfter: a granted reservation with no heartbeat for this long is
+// not AP demand (clients heartbeat every few seconds; see health.APWatch.Alive).
+const apClientSilentAfter = 60 * time.Second
+
+// apGrantAliveLocked reports whether grant id still stands for a live client:
+// false only for an active reservation whose last heartbeat is older than
+// apClientSilentAfter. A reservation its holder released (it tried and gave
+// up) still counts; one released by lease expiry was withdrawn (Release).
+func (m *Manager) apGrantAliveLocked(id string) bool {
+	r := m.findLocked(id)
+	if r == nil || r.State != api.StateActive || r.ExpiresAt == nil || m.lease <= 0 {
+		return true
+	}
+	last := r.ExpiresAt.Add(-m.lease)
+	return m.now().Sub(last) <= apClientSilentAfter
 }
 
 // apOnLocked reports whether the AP check runs.
