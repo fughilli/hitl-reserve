@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -310,5 +311,30 @@ func TestStatusAdvertisesShapes(t *testing.T) {
 	m := New("h", time.Minute, newFakeRunner(), WithUnits([]runner.Unit{c6("x")}))
 	if f := m.Status().Features; !reflect.DeepEqual(f, []string{"shape"}) {
 		t.Fatalf("features = %v", f)
+	}
+}
+
+// keyedRunner is a host whose sessions are told apart only by ssh key (a Mac).
+type keyedRunner struct{ *fakeRunner }
+
+func (keyedRunner) SharesSessionByKey() bool { return true }
+
+func TestMultiUnitShapeRefusedWhereSessionsShareTheKey(t *testing.T) {
+	units, dom := rigBench()
+	m := New("mac", time.Minute, keyedRunner{newFakeRunner()}, WithUnits(units), dom)
+
+	err := m.Feasible(gang("soak", 2, "rf"))
+	if !errors.Is(err, ErrBadShape) || !strings.Contains(err.Error(), "reserve each unit separately") {
+		t.Fatalf("two units on one key: err = %v", err)
+	}
+	if err := m.Feasible(gang("soak", 1, "")); err != nil {
+		t.Fatalf("one unit is unambiguous: %v", err)
+	}
+	if f := m.Status().Features; len(f) != 0 {
+		t.Fatalf("features = %v; clients would send shapes", f)
+	}
+	// Other hosts still take both.
+	if err := New("pi", time.Minute, newFakeRunner(), WithUnits(units), dom).Feasible(gang("mesh", 2, "rf")); err != nil {
+		t.Fatal(err)
 	}
 }

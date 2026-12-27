@@ -528,7 +528,9 @@ The catalog is declarative JSON. The four hardware scenarios in one file:
   `units`/`endpoints`/`unit_types` in member order (`unit`/`endpoint` = member 0).
   `within` is a domain kind (all units share one domain of it) or a domain name;
   without a registry the host is one colocation scope. A shape that could never be
-  granted on the host is rejected with 400. One release ends all members.
+  granted on the host is rejected with 400. One release ends all members. A Mac
+  host refuses shapes of more than one unit, and does not list `shape` in
+  `features`: it tells sessions apart by ssh key, and a reservation has one key.
 - **Planner** (`--planner=off|shadow|on`, default off): plans every unit's time
   line (running holds until their expected end, then each queued request in the
   earliest slot its shape fits) with conservative backfill, scarce-first and

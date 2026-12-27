@@ -267,6 +267,11 @@ func (m *Manager) Feasible(req api.ReserveRequest) error {
 // feasibleLocked: could some set of this host's units (busy or not) ever serve
 // these members? nil, or an ErrBadShape error saying why not.
 func (m *Manager) feasibleLocked(mbs []member, within string) error {
+	if len(mbs) > 1 && m.sharesSessionByKey() {
+		return fmt.Errorf("%w: this host cannot grant %d units in one reservation: it tells sessions "+
+			"apart by ssh key, so every member would get the first unit's board; "+
+			"reserve each unit separately, with its own key", ErrBadShape, len(mbs))
+	}
 	if m.maxConcurrent > 0 && len(mbs) > m.maxConcurrent {
 		return fmt.Errorf("%w: %d units exceeds the host's --max-concurrent %d", ErrBadShape, len(mbs), m.maxConcurrent)
 	}
@@ -362,12 +367,24 @@ func describeShape(mbs []member, within string) string {
 	return out
 }
 
-// featuresLocked is Status.Features: what request features this daemon serves.
+// featuresLocked is Status.Features: what request features this daemon serves. A
+// host that refuses multi-unit shapes does not list "shape", so clients reserve its
+// units one by one.
 func (m *Manager) featuresLocked() []string {
-	if m.planCfg.Mode != PlannerOff {
-		return []string{"shape", "quote"}
+	var out []string
+	if !m.sharesSessionByKey() {
+		out = append(out, "shape")
 	}
-	return []string{"shape"}
+	if m.planCfg.Mode != PlannerOff {
+		out = append(out, "quote")
+	}
+	return out
+}
+
+// sharesSessionByKey: see runner.SessionSharer.
+func (m *Manager) sharesSessionByKey() bool {
+	s, ok := m.run.(runner.SessionSharer)
+	return ok && s.SharesSessionByKey()
 }
 
 // shapeUnservableLocked reports whether a queued SHAPED reservation can no longer
