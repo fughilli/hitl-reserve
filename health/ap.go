@@ -98,6 +98,12 @@ type APWatch struct {
 	Grace time.Duration
 	// MinDemand unmet reservations fail a sample.
 	MinDemand int
+	// Alive, when set, says whether grant id's client is still there (its
+	// reservation heartbeats). An unmet grant whose client went silent is not
+	// demand: a cancelled CI job leaves its granted DUTs unprovisioned, and
+	// counting those read a healthy AP as down (rig-2 12-26 21:12Z and 12-27
+	// 02:17Z, rig-5 12-27 02:22Z). nil counts every grant.
+	Alive func(id string) bool
 
 	rec Record
 	// demandFail: the last failed sample was unmet demand (not the interface),
@@ -116,6 +122,13 @@ func (w *APWatch) Record() Record { return w.rec }
 
 // Down reports whether the AP is down (its record suspended).
 func (w *APWatch) Down() bool { return w.rec.State == api.HealthSuspended }
+
+// Withdraw drops reservation id's grant: its client went away (the lease
+// expired), so its DUTs not joining says nothing about the AP. A grant already
+// met stays met (it is dropped too; it no longer matters).
+func (w *APWatch) Withdraw(id string) {
+	delete(w.grants, id)
+}
 
 // Granted notes demand: reservation id was granted, at t, units needing the AP
 // whose DUTs join with these MACs (see DUTMACs). No MACs = not counted.
@@ -182,7 +195,7 @@ func (w *APWatch) scan(s APSample, known []string, now time.Time) []*apGrant {
 		if !g.met && (newestDUT.After(g.at.Add(-joinSlack)) || joinedAfter(s.Joins, g.macs, g.at)) {
 			g.met = true
 		}
-		if !g.met && now.Sub(g.at) >= w.Grace {
+		if !g.met && now.Sub(g.at) >= w.Grace && (w.Alive == nil || w.Alive(id)) {
 			out = append(out, g)
 		}
 	}

@@ -547,6 +547,9 @@ func (m *Manager) Release(ctx context.Context, id, reason string) error {
 	wasActive := r.State == api.StateActive
 	m.cReleases++
 	log.Printf("release: id=%s class=%s reason=%q wasActive=%v", id, r.Priority, reason, wasActive)
+	if reason == reasonLeaseExpired && m.apOnLocked() {
+		m.ap.Withdraw(id) // its client is gone: its DUTs not joining says nothing of the AP
+	}
 	if wasActive {
 		m.cHoldEnds++
 		if reason == reasonLeaseExpired {

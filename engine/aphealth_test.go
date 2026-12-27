@@ -134,11 +134,88 @@ func TestAPDownFailsQueuedWaiter(t *testing.T) {
 	if a.State != api.StateActive || b.State != api.StateActive || q.State != api.StateQueued {
 		t.Fatalf("setup: %s %s %s", a.State, b.State, q.State)
 	}
-	clk.advance(health.DefaultAPGrace)
+	// Live clients (train 1223-302: tests running, heartbeating, DUTs unable to
+	// join): their grants are demand.
+	for el := time.Duration(0); el < health.DefaultAPGrace; el += 20 * time.Second {
+		clk.advance(20 * time.Second)
+		_ = m.Heartbeat(a.ID)
+		_ = m.Heartbeat(b.ID)
+	}
 	m.ObserveAP(ctx, health.APSample{})
 	v, err := m.Get(q.ID)
 	if err != nil || v.State != api.StateReleased || !strings.HasPrefix(v.Message, ReasonRigDown) {
 		t.Fatalf("queued waiter with the AP down: %+v %v", v, err)
+	}
+}
+
+// Grants whose client went silent are not demand. A cancelled CI job leaves its
+// just-granted reservations heartbeat-less until their lease expires, and nobody
+// provisions their DUTs. Counting them took a healthy AP down: rig-2 2026-12-27
+// (4 grants 02:12:53-59, last heartbeat 02:13:19, suspect 02:17:03, down
+// 02:18:48) and rig-2 2026-12-26 (3 grants 21:08, last heartbeat 21:08:37,
+// suspect 21:12:18, down 21:14:03).
+func TestAPGrantsOfSilentClientsAreNotDemand(t *testing.T) {
+	clk := newClock()
+	th := health.Thresholds{SuspendAfter: 1, ResumeAfter: 1}
+	w := health.NewAPWatch("ap0", th)
+	w.MinDemand = 2
+	m := New("rig", time.Hour, newFakeRunner(), WithUnits(apBench()), WithClock(clk.now), WithHealth(th), WithAPHealth(w, ""))
+	mon := &health.Monitor{Target: m, Checker: &fakeChecker{broken: map[string]string{}}}
+	ctx := context.Background()
+	mon.Sweep(ctx)
+	a := m.Reserve(ctx, typed("ci-1", "esp32c6"))
+	b := m.Reserve(ctx, typed("ci-2", "esp32c6"))
+	q := m.Reserve(ctx, typed("ci-3", "esp32c6"))
+	if a.State != api.StateActive || b.State != api.StateActive || q.State != api.StateQueued {
+		t.Fatalf("setup: %s %s %s", a.State, b.State, q.State)
+	}
+	clk.advance(26 * time.Second) // the job's last heartbeat, then it is cancelled
+	_ = m.Heartbeat(a.ID)
+	_ = m.Heartbeat(b.ID)
+	clk.advance(health.DefaultAPGrace) // 3m44s+ of silence when the AP is judged
+	for i := 0; i < 8; i++ {
+		m.ObserveAP(ctx, health.APSample{})
+		clk.advance(15 * time.Second)
+	}
+	if w.Down() {
+		t.Fatalf("AP down on grants of silent clients: %+v", w.Record())
+	}
+	if v, err := m.Get(q.ID); err != nil || v.State != api.StateQueued {
+		t.Fatalf("queued waiter failed: %+v %v", v, err)
+	}
+}
+
+// A grant whose reservation ended by lease expiry is withdrawn: rig-5 2026-12-27
+// (3 grants 02:17:58-02:18:03 of the same cancelled job, lease expired 02:18:28,
+// suspect 02:22:11, down 02:23:56, suspended for about half an hour).
+func TestAPGrantsOfExpiredLeasesAreWithdrawn(t *testing.T) {
+	clk := newClock()
+	th := health.Thresholds{SuspendAfter: 1, ResumeAfter: 1}
+	w := health.NewAPWatch("ap0", th)
+	w.MinDemand = 2
+	m := New("rig", 30*time.Second, newFakeRunner(), WithUnits(apBench()), WithClock(clk.now), WithHealth(th), WithAPHealth(w, ""))
+	mon := &health.Monitor{Target: m, Checker: &fakeChecker{broken: map[string]string{}}}
+	ctx := context.Background()
+	mon.Sweep(ctx)
+	a := m.Reserve(ctx, typed("ci-1", "esp32c6"))
+	b := m.Reserve(ctx, typed("ci-2", "esp32c6"))
+	if a.State != api.StateActive || b.State != api.StateActive {
+		t.Fatalf("setup: %s %s", a.State, b.State)
+	}
+	clk.advance(31 * time.Second)
+	m.ReapExpired(ctx)
+	for _, id := range []string{a.ID, b.ID} {
+		if v, err := m.Get(id); err == nil && v.State != api.StateReleased {
+			t.Fatalf("lease did not expire: %+v", v)
+		}
+	}
+	clk.advance(health.DefaultAPGrace)
+	for i := 0; i < 8; i++ {
+		m.ObserveAP(ctx, health.APSample{})
+		clk.advance(15 * time.Second)
+	}
+	if w.Down() {
+		t.Fatalf("AP down on grants of expired leases: %+v", w.Record())
 	}
 }
 
