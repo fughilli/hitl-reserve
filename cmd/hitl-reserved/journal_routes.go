@@ -26,7 +26,7 @@ const (
 	journalDefaultDays = 8
 	journalMaxDays     = 14
 	journalMaxBytes    = 32 << 20 // 8 days on a busy rig are about 2 MB
-	journalTimeout     = 2 * time.Minute
+	journalTimeout     = 10 * time.Minute
 )
 
 // The timestamp, host and identifier are the journal's own, so a line another program
@@ -37,8 +37,10 @@ var journalLine = regexp.MustCompile(
 // journalReader starts reading the last days of the daemon's journal.
 type journalReader func(ctx context.Context, days int, out io.Writer) error
 
+// readJournal runs at the lowest priority: 8 days of journal keep one core of a rig busy
+// for a minute or more, and the tests on it come first.
 func readJournal(ctx context.Context, days int, out io.Writer) error {
-	cmd := exec.CommandContext(ctx, "journalctl", "-t", "hitl-reserved",
+	cmd := exec.CommandContext(ctx, "nice", "-n", "19", "journalctl", "-t", "hitl-reserved",
 		"--since", fmt.Sprintf("-%dd", days), "--no-pager", "-q", "-o", "short-iso")
 	var stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = out, &stderr
