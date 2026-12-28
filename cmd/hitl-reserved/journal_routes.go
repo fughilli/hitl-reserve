@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -68,9 +69,10 @@ func journalRoutes(mux *http.ServeMux, read journalReader) {
 	var busy sync.Mutex // one read at a time: it costs the rig CPU and disk
 	mux.HandleFunc("GET /journal", func(w http.ResponseWriter, r *http.Request) {
 		days := journalDefaultDays
-		if s := r.URL.Query().Get("days"); s != "" {
+		q, badQuery := url.ParseQuery(r.URL.RawQuery)
+		if s := q.Get("days"); s != "" || badQuery != nil {
 			n, err := strconv.Atoi(s)
-			if err != nil || n < 1 || n > journalMaxDays {
+			if badQuery != nil || err != nil || n < 1 || n > journalMaxDays {
 				writeErr(w, http.StatusBadRequest, fmt.Sprintf("days must be 1..%d", journalMaxDays))
 				return
 			}
