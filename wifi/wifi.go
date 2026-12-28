@@ -20,9 +20,11 @@ package wifi
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -89,7 +91,9 @@ type Stations struct {
 	lookup func(host string) []string // resolve a network component address
 
 	mu     sync.Mutex
-	claims map[string]map[string]bool // reservation id -> claimed IPs
+	claims map[string]map[string]string // reservation id -> claimed IP -> its MAC when claimed
+
+	claimsPath string // "" = claims are kept in memory only
 }
 
 // New returns a Stations for iface, mapping IPs to MACs via the dnsmasq leases file
@@ -110,7 +114,7 @@ func New(iface, leasesPath, iwBin string) *Stations {
 			return string(out), nil
 		},
 		lookup: getentHosts,
-		claims: map[string]map[string]bool{},
+		claims: map[string]map[string]string{},
 	}
 }
 
@@ -122,7 +126,7 @@ func NewWithSource(iface, leasesPath, arpPath string, dump func(context.Context)
 		lookup = func(string) []string { return nil }
 	}
 	return &Stations{iface: iface, leases: leasesPath, arp: arpPath, dump: dump, lookup: lookup,
-		claims: map[string]map[string]bool{}}
+		claims: map[string]map[string]string{}}
 }
 
 // Iface is the AP interface this serves.
@@ -137,22 +141,95 @@ func (s *Stations) Claim(id, ip string, isActive func(string) bool) error {
 		return fmt.Errorf("invalid ip %q", ip)
 	}
 	ip = addr.String()
-	if _, ok := s.macTable()[ip]; !ok {
+	mac, ok := s.macTable()[ip]
+	if !ok {
 		return fmt.Errorf("%w (%s on %s)", ErrNoStation, ip, s.iface)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pruneLocked(isActive)
 	for other, ips := range s.claims {
-		if other != id && ips[ip] {
+		if other != id && ips[ip] == mac { // a claim ends when another station gets the address
 			return fmt.Errorf("%w (%s)", ErrClaimed, ip)
 		}
 	}
 	if s.claims[id] == nil {
-		s.claims[id] = map[string]bool{}
+		s.claims[id] = map[string]string{}
 	}
-	s.claims[id][ip] = true
+	s.claims[id][ip] = mac
+	s.saveLocked()
 	return nil
+}
+
+// Claims returns the claimed stations: address -> reservation id. A claim counts
+// while the station that was claimed still has the address.
+func (s *Stations) Claims() map[string]string {
+	table := s.macTable()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[string]string{}
+	for id, ips := range s.claims {
+		for ip, mac := range ips {
+			if table[ip] == mac {
+				out[ip] = id
+			}
+		}
+	}
+	return out
+}
+
+// PersistClaims keeps the claims in path, so they outlive a daemon restart (the
+// reservations do), and loads the ones an earlier daemon left there.
+func (s *Stations) PersistClaims(path string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.claimsPath = path
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	claims := map[string]map[string]string{}
+	if err := json.Unmarshal(raw, &claims); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	s.claims = claims
+	return nil
+}
+
+func (s *Stations) saveLocked() {
+	if s.claimsPath == "" {
+		return
+	}
+	raw, err := json.Marshal(s.claims)
+	if err == nil {
+		tmp := s.claimsPath + ".tmp"
+		if err = os.WriteFile(tmp, raw, 0o600); err == nil {
+			err = os.Rename(tmp, s.claimsPath)
+		}
+	}
+	if err != nil {
+		log.Printf("wifi: ERROR: station claims not saved, a daemon restart loses them: %v", err)
+	}
+}
+
+// Table lists every address the AP knows with its MAC, and the DHCP host name where
+// the lease has one. Reads files only (no iw).
+func (s *Stations) Table() []Lease {
+	hosts := map[string]string{}
+	if f, err := os.Open(s.leases); err == nil {
+		for _, l := range ParseLeases(f) {
+			hosts[l.IP] = l.Hostname
+		}
+		f.Close()
+	}
+	var out []Lease
+	for ip, mac := range s.macTable() {
+		out = append(out, Lease{MAC: mac, IP: ip, Hostname: hosts[ip]})
+	}
+	return out
 }
 
 // Forget drops every claim of reservation id.
@@ -160,6 +237,7 @@ func (s *Stations) Forget(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.claims, id)
+	s.saveLocked()
 }
 
 func (s *Stations) pruneLocked(isActive func(string) bool) {

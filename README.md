@@ -361,6 +361,34 @@ are exclusive among active reservations (409 on a station another one owns), lap
 when the reservation ends, and need the reservation to be active (409 while queued);
 a report never contains another reservation's stations. 501 without `--wifi-iface`.
 
+### Keeping a reservation on its own boards
+
+On a host that runs the DUTs' access point, any reservation's container can by
+default connect to every board on that subnet, including one another reservation is
+using. `--dut-net-filter` (package `dutnet`; needs `--wifi-iface`, `nft`, and podman's
+bridge network) limits each container to its own boards:
+
+- `off` (default), `observe` (only logs what would be refused), or `enforce`: a
+  connection to a board that belongs to another unit, held or idle, or that another
+  reservation claimed, is refused at once (ICMP admin-prohibited) rather than timing out.
+- A board is recognised by its MAC: the USB serial of an Espressif board, that MAC with
+  the locally-administered bit, and any `station_macs` listed on a seeded unit (for a
+  board whose USB serial is not its radio's MAC). Its address is followed through the
+  AP's leases, so a board may change address. A gang reaches all of its boards.
+- An address nobody is known to own, such as firmware on a random MAC, is governed by
+  `--dut-net-unknown allow|deny` (default `allow`; both are logged). The holder makes it
+  its own with `POST /reservation/{id}/wifi {"ip": "…"}`; claims survive a daemon restart
+  and end when another station has the address.
+- Only traffic from a reservation's container out of `--wifi-iface` is touched. Boards
+  reached over another network are not filtered.
+
+**The filter fails open.** If it cannot work or an update fails, traffic is allowed and
+the log says `dutnet: ERROR … NOT isolated`; the rules expire by themselves two minutes
+after the daemon stops renewing them. With `--net-host` or a runner without containers it
+cannot work at all. Every refusal is logged with the reservation, address and owning unit,
+and noted on the reservation. Metrics: `hitl_dutnet_up`, `hitl_dutnet_failures_total`,
+`hitl_dutnet_refused_total`, `hitl_dutnet_unknown_total`.
+
 ### Logic-analyzer ops
 
 `POST /shared/logic-analyzer` (or `hitl shared logic-analyzer --unit U '<body>'`)

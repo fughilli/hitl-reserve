@@ -1,0 +1,21 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "dutnet",
+    srcs = [
+        "guard.go",
+        "plan.go",
+        "render.go",
+    ],
+    importpath = "github.com/fughilli/hitl-reserve/dutnet",
+    visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "dutnet_test",
+    srcs = [
+        "dutnet_test.go",
+        "kernel_test.go",
+    ],
+    embed = [":dutnet"],
+)

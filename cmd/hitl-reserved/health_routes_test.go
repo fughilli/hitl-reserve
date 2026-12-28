@@ -41,7 +41,7 @@ func TestHealthSurfaces(t *testing.T) {
 	mon := &health.Monitor{Target: mgr, Checker: deadPhone{}}
 	mon.Sweep(context.Background())
 	mon.Sweep(context.Background())
-	srv := httptest.NewServer(routes(context.Background(), mgr, shared.NewRegistry(), "ws", identity.New(identity.ModeNone), nil, ""))
+	srv := httptest.NewServer(routes(context.Background(), mgr, shared.NewRegistry(), "ws", identity.New(identity.ModeNone), nil, "", nil))
 	t.Cleanup(srv.Close)
 
 	var st api.Status
@@ -102,7 +102,7 @@ func TestAPHealthSurfaces(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		mgr.ObserveAP(context.Background(), health.APSample{Err: errors.New("interface is in managed mode, not AP")})
 	}
-	srv := httptest.NewServer(routes(context.Background(), mgr, shared.NewRegistry(), "ws", identity.New(identity.ModeNone), nil, ""))
+	srv := httptest.NewServer(routes(context.Background(), mgr, shared.NewRegistry(), "ws", identity.New(identity.ModeNone), nil, "", nil))
 	t.Cleanup(srv.Close)
 
 	var st api.Status

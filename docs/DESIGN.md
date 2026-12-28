@@ -201,6 +201,11 @@ termination, and audit belong to that layer. The per-reservation SSH key is the
 only credential that reaches into an environment, and it is authorized for exactly
 the lease duration.
 
+On the device side, a host that runs the DUTs' access point can keep each environment on
+its own boards (`--dut-net-filter`, package `dutnet`, off by default; see the README).
+It protects reservations from each other's mistakes and fails open with an error in the
+log; it is not a boundary against hostile code.
+
 ## Deliberate non-goals / simplifications vs. splanc
 
 - **stdlib-only**: no YAML (JSON catalog), no `client_golang` (hand-rolled

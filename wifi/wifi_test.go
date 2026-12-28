@@ -195,3 +195,40 @@ func TestAllStations(t *testing.T) {
 		t.Fatalf("all: %+v", all)
 	}
 }
+
+// A claim outlives a daemon restart, and ends when another station has the address.
+func TestClaimsPersistAndFollowTheStation(t *testing.T) {
+	dir := t.TempDir()
+	leases, path := dir+"/leases", dir+"/claims.json"
+	lease := func(mac string) {
+		if err := os.WriteFile(leases, []byte("0 "+mac+" 10.42.0.7 * *\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	open := func() *Stations {
+		s := NewWithSource("ap0", leases, dir+"/noarp", nil, nil)
+		if err := s.PersistClaims(path); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	active := func(string) bool { return true }
+	lease("02:0c:6a:00:00:01")
+	if err := open().Claim("r1", "10.42.0.7", active); err != nil {
+		t.Fatal(err)
+	}
+	s := open()
+	if got := s.Claims(); got["10.42.0.7"] != "r1" {
+		t.Fatalf("claims after a restart: %v", got)
+	}
+	if err := s.Claim("r2", "10.42.0.7", active); !errors.Is(err, ErrClaimed) {
+		t.Fatalf("want ErrClaimed, got %v", err)
+	}
+	lease("02:0c:6a:00:00:02")
+	if got := s.Claims(); len(got) != 0 {
+		t.Fatalf("the claim followed the address, not the station: %v", got)
+	}
+	if err := s.Claim("r2", "10.42.0.7", active); err != nil {
+		t.Fatal(err)
+	}
+}

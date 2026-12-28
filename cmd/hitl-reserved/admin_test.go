@@ -49,7 +49,7 @@ func TestAdminLimitsAuthAndApply(t *testing.T) {
 	}
 	mgr := engine.New("rig", time.Hour, noopRunner{}, engine.WithStateDir(dir), engine.WithMaxConcurrent(1),
 		engine.WithUnits([]runner.Unit{{Name: "a", Type: "esp32c6"}, {Name: "b", Type: "esp32c6"}}))
-	srv := httptest.NewServer(routes(context.Background(), mgr, shared.NewRegistry(), "ws", identity.New(identity.ModeNone), nil, tok))
+	srv := httptest.NewServer(routes(context.Background(), mgr, shared.NewRegistry(), "ws", identity.New(identity.ModeNone), nil, tok, nil))
 	defer srv.Close()
 	reserveHTTP(t, srv.URL, "x", "")
 	q := reserveHTTP(t, srv.URL, "y", "")
@@ -82,7 +82,7 @@ func TestAdminLimitsAuthAndApply(t *testing.T) {
 	}
 
 	// No token configured: the admin API is closed.
-	srv2 := httptest.NewServer(routes(context.Background(), mgr, shared.NewRegistry(), "ws", identity.New(identity.ModeNone), nil, ""))
+	srv2 := httptest.NewServer(routes(context.Background(), mgr, shared.NewRegistry(), "ws", identity.New(identity.ModeNone), nil, "", nil))
 	defer srv2.Close()
 	if r, _ := doReq(t, "PUT", srv2.URL+"/admin/limits", "anything", body); r.StatusCode != http.StatusForbidden {
 		t.Fatalf("disabled admin: %d", r.StatusCode)

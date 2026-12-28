@@ -257,3 +257,24 @@ func writeFile(t *testing.T, path, content string) {
 		t.Fatal(err)
 	}
 }
+
+func TestSeededStationMACs(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "seeded.json")
+	writeFile(t, file, `[
+		{"name": "p4-c", "kind": "usb", "station_macs": ["b0:a6:04:00:00:01"]},
+		{"name": "pair", "components": [{"name": "x", "station_macs": ["b0:a6:04:00:00:02"]}, {"name": "y"}]}
+	]`)
+	units, err := newSeededMonitor(t, file).Scan()
+	if err != nil || len(units) != 2 {
+		t.Fatalf("%v %v", units, err)
+	}
+	got := map[string][]string{}
+	for _, u := range units {
+		for _, c := range u.Components {
+			got[c.Name] = c.StationMACs
+		}
+	}
+	if got["p4-c"][0] != "b0:a6:04:00:00:01" || got["x"][0] != "b0:a6:04:00:00:02" || got["y"] != nil {
+		t.Fatalf("station macs %v", got)
+	}
+}
