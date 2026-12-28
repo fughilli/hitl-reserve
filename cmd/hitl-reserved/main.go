@@ -573,6 +573,13 @@ type tapCapabler interface {
 	TapCaps(unit string) []string
 }
 
+// ttyNoter is a shared broker that wants to know which tty nodes are whose, to
+// name the units in its reports (the analyzer's abort report names the boards on
+// its USB bus).
+type ttyNoter interface {
+	NoteUnitTTYs(unit string, ttys []string)
+}
+
 // enrichFn returns a discovery enrich hook that unions each shared resource's
 // per-unit tap capabilities into a discovered unit. This is how a discovered board
 // picks up its "logic-analyzer-*" capability from the channel map without a catalog
@@ -583,11 +590,18 @@ func enrichFn(reg *shared.Registry) func(*runner.Unit) {
 		for _, c := range u.Capabilities {
 			set[c] = true
 		}
+		var ttys []string
+		for _, c := range u.Components {
+			ttys = append(ttys, c.Devices...)
+		}
 		for _, b := range reg.List() {
 			if tc, ok := b.(tapCapabler); ok {
 				for _, cap := range tc.TapCaps(u.Name) {
 					set[cap] = true
 				}
+			}
+			if tn, ok := b.(ttyNoter); ok {
+				tn.NoteUnitTTYs(u.Name, ttys)
 			}
 		}
 		u.Capabilities = u.Capabilities[:0]
@@ -633,7 +647,9 @@ func routes(ctx context.Context, mgr *engine.Manager, reg *shared.Registry, work
 
 	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-		writeMetrics(w, mgr.Metrics(), metrics.ReadHost())
+		snap := mgr.Metrics()
+		writeMetrics(w, snap, metrics.ReadHost())
+		writeAnalyzerMetrics(w, snap.Host, snap.Workspace, reg)
 	})
 
 	// The plan as a few Prometheus series (schedule_metrics.go): scraped every few

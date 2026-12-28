@@ -4,6 +4,7 @@ go_library(
     name = "hitl-reserved_lib",
     srcs = [
         "admin.go",
+        "analyzer_metrics.go",
         "autocap.go",
         "health_metrics.go",
         "main.go",
@@ -40,6 +41,7 @@ go_test(
     name = "hitl-reserved_test",
     srcs = [
         "admin_test.go",
+        "analyzer_metrics_test.go",
         "autocap_test.go",
         "checkcatalog_test.go",
         "domains_flag_test.go",
@@ -63,6 +65,7 @@ go_test(
         "//metrics",
         "//runner",
         "//shared",
+        "//shared/analyzer",
         "//wifi",
     ],
 )

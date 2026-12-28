@@ -178,6 +178,7 @@ func (b *Broker) timing(ctx context.Context, req CaptureRequest, o TimingOptions
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	defer b.noteOp("timing", req.Unit)
 
 	// The binary output is the raw logic payload, bit i = channel Di, whichever
 	// subset is enabled: N channels (all within D0-D7) cost the same USB bandwidth
