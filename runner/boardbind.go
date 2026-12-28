@@ -234,19 +234,26 @@ var killEnv = func(ctx context.Context, p *PodmanRunner, id string) error {
 // returns the *BoardMismatchError for the engine to fail the reservation with.
 func (p *PodmanRunner) CheckBoards(ctx context.Context, id string) error {
 	p.mu.Lock()
-	b, ok := p.bound[id]
 	f := p.follow[id]
+	p.mu.Unlock()
+	if f != nil {
+		// Followed ttys: every follower re-checks and moves its nodes (all of
+		// them, two-phase; see syncAllFollowers); one found late is cut there.
+		// The fixed bindings' node names are stale once a board has moved.
+		p.syncAllFollowers(ctx)
+	}
+	p.mu.Lock()
+	b, ok := p.bound[id]
+	f = p.follow[id]
 	late := p.late[id]
 	delete(p.late, id)
 	p.mu.Unlock()
 	var mm *BoardMismatchError
 	switch {
 	case late != nil:
-		mm = late // a background sync already cut it
+		mm = late // a sync already cut it
 	case f != nil:
-		// Followed ttys: the follower re-checks and moves the nodes; the fixed
-		// bindings' node names are stale once a board has moved.
-		mm = p.syncFollowOne(id, f)
+		return nil
 	case ok:
 		mm = checkBindings(b.Unit, b.Boards)
 	}

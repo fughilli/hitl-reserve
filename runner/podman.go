@@ -97,6 +97,7 @@ type PodmanRunner struct {
 	follow     map[string]*ttyFollower
 	late       map[string]*BoardMismatchError
 	followOnce sync.Once
+	syncMu     sync.Mutex // one follower sync at a time (syncAllFollowers)
 }
 
 // NewPodman builds a PodmanRunner, filling defaults.
@@ -286,7 +287,7 @@ func (p *PodmanRunner) Start(ctx context.Context, id, owner, sshKey string, unit
 	if fp != nil {
 		// Fail closed: an environment whose nodes can't be kept on its boards is
 		// not handed out.
-		if err := p.startFollow(lctx, id, fp.follower, false); err != nil {
+		if err := p.startFollow(lctx, id, fp.follower); err != nil {
 			p.unbind(id)
 			p.stopUSBSync(id)
 			_, _ = p.podman(lctx, "rm", "-f", name)
@@ -513,7 +514,7 @@ func (p *PodmanRunner) Adopt(ctx context.Context, id string, unit Unit) error {
 		p.bind(id, boundEnv{Unit: unit.Name, Boards: boards})
 	}
 	if f, ok := loadFollow(p.cfg.StateDir, id); ok {
-		if err := p.startFollow(ctx, id, f, true); err != nil {
+		if err := p.startFollow(ctx, id, f); err != nil {
 			return fmt.Errorf("container %s: serial tty follow: %w", name, err)
 		}
 	} else if lbl, err := p.podman(ctx, "inspect", "--format", "{{index .Config.Labels \"hitl.follow\"}}", name); err == nil && strings.TrimSpace(lbl) == "1" {

@@ -15,29 +15,54 @@ import (
 
 const (
 	oPath            = 0x200000 // O_PATH (same on amd64 and arm64)
+	resolveNoXdev    = 0x01     // RESOLVE_NO_XDEV
 	resolveNoMagic   = 0x02     // RESOLVE_NO_MAGICLINKS
 	resolveInRoot    = 0x10     // RESOLVE_IN_ROOT
 	atSymlinkNoFollo = 0x100    // AT_SYMLINK_NOFOLLOW
 )
 
-// openEnvOfPID opens the root of the environment whose init is pid (held as an
-// fd, so a recycled pid can't redirect later writes) and its tty device gate.
-func openEnvOfPID(pid int, adopt bool) (envFS, ttyGate, error) {
-	fs, err := openRootFS(filepath.Join(procRoot, strconv.Itoa(pid), "root"))
+// openEnvOfPID opens the /dev of the environment whose init is pid (held as an
+// fd, so a recycled pid can't redirect later writes) and returns it with the
+// function that attaches its tty gate.
+func openEnvOfPID(pid int) (envFS, func(gateState) (ttyGate, error), error) {
+	root, err := syscall.Open(filepath.Join(procRoot, strconv.Itoa(pid), "root"), oPath|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, nil, err
 	}
+	dev, err := openat2Dir(root, "dev", resolveInRoot|resolveNoMagic)
+	syscall.Close(root)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open the environment's /dev: %w", err)
+	}
+	fs := &rootFS{root: dev}
 	cg, err := envCgroup(pid)
 	if err != nil {
 		fs.close()
 		return nil, nil, err
 	}
-	gate, err := openBPFGate(cg, adopt)
-	if err != nil {
-		fs.close()
-		return nil, nil, fmt.Errorf("tty gate on %s: %w", cg, err)
+	attach := func(st gateState) (ttyGate, error) {
+		g, err := openBPFGate(cg, st)
+		if err != nil {
+			return nil, fmt.Errorf("tty gate on %s: %w", cg, err)
+		}
+		return g, nil
 	}
-	return fs, gate, nil
+	return fs, attach, nil
+}
+
+// openat2Dir opens rel under dirfd as an O_PATH directory with resolve flags.
+func openat2Dir(dirfd int, rel string, resolve uint64) (int, error) {
+	p, err := syscall.BytePtrFromString(rel)
+	if err != nil {
+		return -1, err
+	}
+	how := openHow{flags: oPath | syscall.O_DIRECTORY | syscall.O_CLOEXEC, resolve: resolve}
+	fd, _, e := syscall.Syscall6(sysOpenat2, uintptr(dirfd), uintptr(unsafe.Pointer(p)),
+		uintptr(unsafe.Pointer(&how)), unsafe.Sizeof(how), 0, 0)
+	if e != 0 {
+		return -1, e
+	}
+	return int(fd), nil
 }
 
 // envCgroup is the cgroup directory covering every process of the environment
@@ -70,7 +95,10 @@ func envCgroup(pid int) (string, error) {
 // cgroupRoot is the cgroup v2 mount; a package var for tests.
 var cgroupRoot = "/sys/fs/cgroup"
 
-// rootFS is an envFS over an environment root held open as an O_PATH fd.
+// rootFS is an envFS over a directory (the environment's /dev) held open as an
+// O_PATH fd. Paths resolve inside it, never crossing a mount (so never into
+// /dev/pts, /dev/shm or a bind mount such as /dev/bus/usb) and never through a
+// /proc magic link.
 type rootFS struct{ root int }
 
 func openRootFS(path string) (*rootFS, error) {
@@ -84,22 +112,13 @@ func openRootFS(path string) (*rootFS, error) {
 type openHow struct{ flags, mode, resolve uint64 }
 
 // openIn opens rel (resolved inside the root; symlinks are followed as if the
-// root were /, and magic /proc links are refused) as an O_PATH directory fd.
+// root were /, mounts are not crossed, magic /proc links are refused) as an
+// O_PATH directory fd.
 func (r *rootFS) openIn(rel string) (int, error) {
 	if rel == "" || rel == "." {
 		return syscall.Dup(r.root)
 	}
-	p, err := syscall.BytePtrFromString(rel)
-	if err != nil {
-		return -1, err
-	}
-	how := openHow{flags: oPath | syscall.O_DIRECTORY | syscall.O_CLOEXEC, resolve: resolveInRoot | resolveNoMagic}
-	fd, _, e := syscall.Syscall6(sysOpenat2, uintptr(r.root), uintptr(unsafe.Pointer(p)),
-		uintptr(unsafe.Pointer(&how)), unsafe.Sizeof(how), 0, 0)
-	if e != 0 {
-		return -1, e
-	}
-	return int(fd), nil
+	return openat2Dir(r.root, rel, resolveInRoot|resolveNoXdev|resolveNoMagic)
 }
 
 // parent opens rel's parent directory (making missing directories, inside the

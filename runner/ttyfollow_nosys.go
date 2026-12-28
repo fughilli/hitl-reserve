@@ -6,6 +6,6 @@ import "errors"
 
 // openEnvOfPID: following ttys needs Linux (openat2, cgroup device programs) on
 // amd64 or arm64.
-func openEnvOfPID(pid int, adopt bool) (envFS, ttyGate, error) {
+func openEnvOfPID(pid int) (envFS, func(gateState) (ttyGate, error), error) {
 	return nil, nil, errors.New("following serial ttys needs linux on amd64 or arm64")
 }

@@ -532,18 +532,24 @@ The catalog is declarative JSON. The four hardware scenarios in one file:
   its USB interface (port) and serial instead: `HITL_TTY` (and every env value
   that named the tty) is the stable link `/dev/hitl/serial-<component>`, the
   catalog path and by-id path point at it, and the node behind it is kept under
-  the board's current host kernel name, written by the daemon through
-  `/proc/<pid>/root` with in-root path resolution (the environment has
-  `--cap-drop mknod`). Which numbers the environment may open at all is decided by
-  a cgroup device program the daemon attaches next to crun's (crun's rule opens the
-  tty major; the gate only the boards' current numbers), so a handle the
-  environment kept (an O_PATH fd, a hard link) can't reopen an old number. When a
-  tty vanishes its number is closed and its node removed at once (kernel uevent,
-  plus the 1 s check), before the kernel can hand that number to another board; a
-  number is opened again only for a tty whose interface and serial are the
-  board's. A check that finds a held node already on another board still cuts
-  and fails the reservation as above. When a board comes back under a new name the
-  daemon logs which processes still held the old node. Not with `--privileged`.
+  the board's current host kernel name, written by the daemon in the
+  environment's `/dev` (held open; paths resolve inside it and never cross a
+  mount; the environment has `--cap-drop mknod`). Which numbers the environment
+  may open at all is decided by a cgroup device program the daemon attaches next
+  to crun's (crun's rule opens the tty major; the gate only the boards' current
+  numbers), so a handle the environment kept (an O_PATH fd, a hard link) can't
+  reopen an old number. A vanished tty's number is closed straight from the
+  kernel's remove uevent, before any other work, then its node is removed; the
+  kernel frees the number just after that uevent, and another board can only get
+  it by finishing enumeration in that same instant. Every environment's closes
+  run before any environment's opens, and a number is opened again only for a tty
+  whose interface and serial are the board's. A check that finds a number the
+  environment had already on another board, or a number that could not be
+  closed, still cuts and fails the reservation as above. After a daemon restart
+  each environment gets a fresh gate opening only the numbers that are its boards'
+  now (never a saved one unchecked); an environment started following whose state
+  is missing is not adopted. When a board comes back under a new name the daemon
+  logs which processes still held the old node. Not with `--privileged`.
 - **`pin_only`** keeps scarce/fragile units (e.g. the one network device) out of
   bare "any unit" / capability-only requests; reach them with `--unit`/`--type`.
 - **`discovery`** layers runtime-detected units on top of the static catalog: USB

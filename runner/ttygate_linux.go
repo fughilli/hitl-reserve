@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log"
 	"runtime"
 	"syscall"
 	"unsafe"
@@ -130,10 +131,11 @@ func ptr(b []byte) uint64 { return uint64(uintptr(unsafe.Pointer(&b[0]))) }
 
 type bpfGate struct{ mapFD, progFD int }
 
-// openBPFGate attaches a fresh gate to cgroup dir cg. With adopt, a gate an
-// earlier daemon attached is reused (its map holds the current numbers); any
-// other stale gate is detached once the new one is in place.
-func openBPFGate(cg string, adopt bool) (*bpfGate, error) {
+// openBPFGate attaches a fresh gate in state st to cgroup dir cg, then detaches
+// every gate an earlier daemon attached there. The new gate's map is filled
+// before it is attached (an empty map would allow everything), and the old gates
+// go only once it is in place, so there is no moment without a gate.
+func openBPFGate(cg string, st gateState) (*bpfGate, error) {
 	cgfd, err := syscall.Open(cg, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
@@ -143,15 +145,26 @@ func openBPFGate(cg string, adopt bool) (*bpfGate, error) {
 	if err != nil {
 		return nil, fmt.Errorf("query device programs: %w", err)
 	}
-	if adopt && len(old) == 1 {
-		return old[0], nil
-	}
-	g, err := newBPFGate()
-	if err != nil {
+	defer func() {
 		for _, o := range old {
 			o.close()
 		}
+	}()
+	g, err := newBPFGate()
+	if err != nil {
 		return nil, err
+	}
+	for _, m := range st.majors {
+		if err := g.followMajor(m); err != nil {
+			g.close()
+			return nil, err
+		}
+	}
+	for _, n := range st.open {
+		if err := g.allow(n[0], n[1]); err != nil {
+			g.close()
+			return nil, err
+		}
 	}
 	a := make([]byte, 20)
 	binary.LittleEndian.PutUint32(a[0:], uint32(cgfd))
@@ -160,18 +173,16 @@ func openBPFGate(cg string, adopt bool) (*bpfGate, error) {
 	binary.LittleEndian.PutUint32(a[12:], bpfFAllowMulti)
 	if _, err := bpfCall(bpfProgAttach, a); err != nil {
 		g.close()
-		for _, o := range old {
-			o.close()
-		}
 		return nil, fmt.Errorf("attach: %w", err)
 	}
-	// A stale gate would keep refusing numbers it never heard of: detach it now
-	// that ours is attached (the new one is at least as strict, so no window).
+	// An old gate only ever narrows what the new one allows (all must allow), so
+	// detaching it now leaves exactly the new state.
 	for _, o := range old {
 		binary.LittleEndian.PutUint32(a[4:], uint32(o.progFD))
 		binary.LittleEndian.PutUint32(a[12:], 0)
-		_, _ = bpfCall(bpfProgDetach, a)
-		o.close()
+		if _, err := bpfCall(bpfProgDetach, a); err != nil {
+			log.Printf("podman: tty gate: detach an earlier gate on %s: %v (it stays, stricter)", cg, err)
+		}
 	}
 	return g, nil
 }

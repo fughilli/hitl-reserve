@@ -128,9 +128,10 @@ func (f *fakeFS) close()                              {}
 
 // fakeGate records which numbers the environment may open.
 type fakeGate struct {
-	fr     *followRig
-	majors map[int]bool
-	open   map[int]bool
+	fr       *followRig
+	majors   map[int]bool
+	open     map[int]bool
+	failDeny bool
 }
 
 func (g *fakeGate) followMajor(m int) error { g.majors[m] = true; return nil }
@@ -140,6 +141,9 @@ func (g *fakeGate) allow(ma, mi int) error {
 	return nil
 }
 func (g *fakeGate) deny(ma, mi int) error {
+	if g.failDeny {
+		return errors.New("map update: no memory")
+	}
 	g.fr.log = append(g.fr.log, fmt.Sprintf("deny %d:%d", ma, mi))
 	g.open[makedev(ma, mi)] = false
 	return nil
@@ -197,12 +201,23 @@ func (fr *followRig) env(p *PodmanRunner, id string, u Unit) (*ttyFollower, *fol
 	gate := &fakeGate{fr: fr, majors: map[int]bool{}, open: map[int]bool{}}
 	// podman's --device made the board's node at its host name.
 	for _, tt := range fp.follower.ttys {
-		must(fr.t, fs.mknod("dev/"+tt.Name, tt.Major, tt.Minor))
+		must(fr.t, fs.mknod(tt.Name, tt.Major, tt.Minor))
 	}
 	old := openEnv
-	openEnv = func(context.Context, *PodmanRunner, string, bool) (envFS, ttyGate, error) { return fs, gate, nil }
+	openEnv = func(context.Context, *PodmanRunner, string) (envFS, func(gateState) (ttyGate, error), error) {
+		return fs, func(st gateState) (ttyGate, error) {
+			for _, m := range st.majors {
+				gate.majors[m] = true
+			}
+			for _, n := range st.open {
+				gate.open[makedev(n[0], n[1])] = true
+			}
+			fr.log = append(fr.log, fmt.Sprintf("attach %v", st.open))
+			return gate, nil
+		}, nil
+	}
 	defer func() { openEnv = old }()
-	if err := p.startFollow(context.Background(), id, fp.follower, false); err != nil {
+	if err := p.startFollow(context.Background(), id, fp.follower); err != nil {
 		fr.t.Fatalf("startFollow: %v", err)
 	}
 	return fp.follower, fp, fs, gate
@@ -226,7 +241,7 @@ func devNumbersIn(t *testing.T, root string) map[int]string {
 	_ = filepath.Walk(root, func(p string, _ os.FileInfo, err error) error {
 		if err == nil {
 			if d, ok := charDev(p); ok {
-				out[d] = strings.TrimPrefix(p, root)
+				out[d] = "/dev" + strings.TrimPrefix(p, root) // the fake root is the environment's /dev
 			}
 		}
 		return nil
@@ -278,7 +293,7 @@ func TestFollowSixBecomesFiveAnotherBoardTakesSix(t *testing.T) {
 	fr.ttyAt("ttyACM6", "", nil)
 	fr.log = nil
 	p.syncAllFollowers(context.Background()) // the remove uevent
-	if strings.Join(fr.log, ", ") != "deny "+devStr(six)+", remove dev/ttyACM6" {
+	if strings.Join(fr.log, ", ") != "deny "+devStr(six)+", remove ttyACM6" {
 		t.Fatalf("on disconnect: %v, want the gate closed first, then the node removed", fr.log)
 	}
 	if gate.opens(six) {
@@ -287,7 +302,17 @@ func TestFollowSixBecomesFiveAnotherBoardTakesSix(t *testing.T) {
 	if err := write(fs, env["HITL_TTY"], "x"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("while A is away HITL_TTY must not open (err %v)", err)
 	}
-	if h := f.ttys[0].holders; len(h) == 0 || !strings.Contains(strings.Join(h, " "), "pid "+strconv.Itoa(os.Getpid())+" ") {
+	// The holder scan runs off the sync path; wait for it (bounded).
+	var h []string
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		f.mu.Lock()
+		h = f.ttys[0].holders
+		f.mu.Unlock()
+		if len(h) > 0 {
+			break
+		}
+	}
+	if !strings.Contains(strings.Join(h, " "), "pid "+strconv.Itoa(os.Getpid())+" ") {
 		t.Errorf("holders of the vanished node = %v, want this test's pid", h)
 	}
 
@@ -296,7 +321,7 @@ func TestFollowSixBecomesFiveAnotherBoardTakesSix(t *testing.T) {
 	fr.ttyAt("ttyACM6", "8-1", six)
 	fr.log = nil
 	p.syncAllFollowers(context.Background()) // the add uevents
-	if strings.Join(fr.log, ", ") != "allow "+devStr(five)+", mknod dev/ttyACM5 "+devStr(five) {
+	if strings.Join(fr.log, ", ") != "allow "+devStr(five)+", mknod ttyACM5 "+devStr(five) {
 		t.Fatalf("on return: %v, want the gate opened, then the node made", fr.log)
 	}
 	nums := devNumbersIn(t, fs.root)
@@ -500,7 +525,7 @@ func TestFollowRenameOntoCatalogName(t *testing.T) {
 	if mm, err := f.sync(); mm != nil || err != nil {
 		t.Fatal(mm, err)
 	}
-	if l, _ := fs.readlink("dev/hitl/serial-dut"); l != "../ttyACM0" {
+	if l, _ := fs.readlink("hitl/serial-dut"); l != "../ttyACM0" {
 		t.Fatalf("link -> %q", l)
 	}
 	must(t, write(fs, "/dev/ttyACM0", "z\n"))
@@ -512,7 +537,7 @@ func TestFollowRenameOntoCatalogName(t *testing.T) {
 	if mm, err := f.sync(); mm != nil || err != nil {
 		t.Fatal(mm, err)
 	}
-	if l, _ := fs.readlink("dev/ttyACM0"); l != "hitl/serial-dut" {
+	if l, _ := fs.readlink("ttyACM0"); l != "hitl/serial-dut" {
 		t.Fatalf("alias back: /dev/ttyACM0 -> %q", l)
 	}
 }
@@ -569,13 +594,154 @@ func TestStartFollowFailsClosed(t *testing.T) {
 	p, _ := testPodman(t)
 	old := openEnv
 	t.Cleanup(func() { openEnv = old })
-	openEnv = func(context.Context, *PodmanRunner, string, bool) (envFS, ttyGate, error) {
-		return nil, nil, errors.New("attach: operation not permitted")
+	openEnv = func(context.Context, *PodmanRunner, string) (envFS, func(gateState) (ttyGate, error), error) {
+		return &fakeFS{root: t.TempDir()}, func(gateState) (ttyGate, error) {
+			return nil, errors.New("attach: operation not permitted")
+		}, nil
 	}
-	if err := p.startFollow(context.Background(), "x", &ttyFollower{unit: "u"}, false); err == nil {
+	f := &ttyFollower{unit: "u", ttys: []*followedTTY{{Component: "dut", TTYMajor: 166}}}
+	if err := p.startFollow(context.Background(), "x", f); err == nil {
 		t.Fatal("startFollow must fail (Start then removes the environment)")
 	}
 	if _, ok := p.follow["x"]; ok {
 		t.Fatal("followed anyway")
+	}
+}
+
+// The kernel frees a removed tty's number right after its remove uevent; the
+// number is closed from the uevent itself, and a sysfs scan taken before that
+// (which still lists the tty) does not open it again.
+func TestFollowRemoveUeventClosesBeforeAnyScan(t *testing.T) {
+	fr := newFollowRig(t)
+	six := openPty(t)
+	fr.board("6-1", serialA)
+	p, killed := testPodman(t)
+	f, _, fs, gate := fr.env(p, "env", c6Unit("c6-board-a", fr.ttyAt("ttyACM6", "6-1", six), serialA))
+	seq := forgetSeq.Load()
+	stale := scanTTYs() // still lists ttyACM6 as board A's
+	fr.log = nil
+	p.forgetNumber(six.major, six.minor)
+	if strings.Join(fr.log, ", ") != "deny "+devStr(six)+", remove ttyACM6" || gate.opens(six) {
+		t.Fatalf("on the uevent: %v (open %v)", fr.log, gate.opens(six))
+	}
+	if mm, err := f.lose(stale); mm != nil || err != nil {
+		t.Fatal(mm, err)
+	}
+	must(t, f.gain(stale, seq))
+	if gate.opens(six) || len(devNumbersIn(t, fs.root)) != 0 {
+		t.Fatalf("a scan from before the uevent opened the number again (log %v)", fr.log)
+	}
+	// A scan after it may (the board is back on the same number).
+	must(t, f.gain(scanTTYs(), forgetSeq.Load()))
+	if !gate.opens(six) || len(*killed) != 0 {
+		t.Fatalf("the board's own number after a fresh scan: open %v, killed %v", gate.opens(six), *killed)
+	}
+}
+
+func TestTTYRemoval(t *testing.T) {
+	ev := func(fields ...string) []byte { return []byte(strings.Join(fields, "\x00") + "\x00") }
+	ma, mi, ok := ttyRemoval(ev("remove@/devices/x/tty/ttyACM6", "ACTION=remove", "SUBSYSTEM=tty", "MAJOR=166", "MINOR=6", "DEVNAME=ttyACM6"))
+	if !ok || ma != 166 || mi != 6 {
+		t.Fatalf("remove: %d %d %v", ma, mi, ok)
+	}
+	if _, _, ok := ttyRemoval(ev("add@/devices/x/tty/ttyACM6", "ACTION=add", "SUBSYSTEM=tty", "MAJOR=166", "MINOR=6")); ok {
+		t.Fatal("an add is not a removal")
+	}
+	if _, _, ok := ttyRemoval(ev("remove@/devices/x", "ACTION=remove", "SUBSYSTEM=usb", "MAJOR=189", "MINOR=6")); ok {
+		t.Fatal("not a tty")
+	}
+}
+
+// A number that can't be closed in the gate cuts the environment.
+func TestFollowGateFailureCuts(t *testing.T) {
+	fr := newFollowRig(t)
+	six := openPty(t)
+	fr.board("6-1", serialA)
+	p, killed := testPodman(t)
+	_, _, _, gate := fr.env(p, "env", c6Unit("c6-board-a", fr.ttyAt("ttyACM6", "6-1", six), serialA))
+	gate.failDeny = true
+	fr.ttyAt("ttyACM6", "", nil)
+	var mm *BoardMismatchError
+	if err := p.CheckBoards(context.Background(), "env"); !errors.As(err, &mm) || !strings.Contains(mm.Got, "tty gate failed") {
+		t.Fatalf("err = %v, want a cut for the gate failure", err)
+	}
+	if len(*killed) != 1 {
+		t.Fatalf("killed = %v", *killed)
+	}
+}
+
+// Adopting after a daemon restart: the saved number now belongs to another
+// board. The fresh gate does not open it, and the environment is not adopted.
+func TestFollowAdoptDoesNotReopenAMovedNumber(t *testing.T) {
+	fr := newFollowRig(t)
+	six, five := openPty(t), openPty(t)
+	fr.board("6-1", serialA)
+	fr.board("8-1", serialB)
+	p, _ := testPodman(t)
+	fr.env(p, "env", c6Unit("c6-board-a", fr.ttyAt("ttyACM6", "6-1", six), serialA))
+	saved, ok := loadFollow(p.cfg.StateDir, "env")
+	if !ok {
+		t.Fatal("no saved state")
+	}
+	p.unfollow("env") // the daemon stops
+	fr.ttyAt("ttyACM5", "6-1", five)
+	fr.ttyAt("ttyACM6", "8-1", six) // B took 6 meanwhile
+	fs := &fakeFS{fr: fr, root: t.TempDir()}
+	gate := &fakeGate{fr: fr, majors: map[int]bool{}, open: map[int]bool{}}
+	var attached gateState
+	old := openEnv
+	t.Cleanup(func() { openEnv = old })
+	openEnv = func(context.Context, *PodmanRunner, string) (envFS, func(gateState) (ttyGate, error), error) {
+		return fs, func(st gateState) (ttyGate, error) {
+			attached = st
+			for _, m := range st.majors {
+				gate.majors[m] = true
+			}
+			for _, n := range st.open {
+				gate.open[makedev(n[0], n[1])] = true
+			}
+			return gate, nil
+		}, nil
+	}
+	var mm *BoardMismatchError
+	if err := p.startFollow(context.Background(), "env", saved); !errors.As(err, &mm) {
+		t.Fatalf("adopt: %v, want the mismatch", err)
+	}
+	if len(attached.open) != 0 || gate.opens(six) || gate.opens(five) {
+		t.Fatalf("the fresh gate opened %v", attached.open)
+	}
+	if len(attached.majors) != 1 || attached.majors[0] != six.major {
+		t.Fatalf("majors %v", attached.majors)
+	}
+}
+
+// One environment is never given a number another still has open: every close
+// of a sync comes before any open.
+func TestFollowClosesEverywhereBeforeOpening(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		fr := newFollowRig(t)
+		four, five := openPty(t), openPty(t)
+		fr.board("6-1", serialA)
+		fr.board("8-1", serialB)
+		p, _ := testPodman(t)
+		fr.env(p, "x", c6Unit("c6-board-a", fr.ttyAt("ttyACM5", "6-1", five), serialA))
+		fr.env(p, "y", c6Unit("c6-board-b", fr.ttyAt("ttyACM4", "8-1", four), serialB))
+		fr.ttyAt("ttyACM5", "", nil)
+		fr.ttyAt("ttyACM4", "", nil)
+		fr.ttyAt("ttyACM5", "8-1", five) // B now has 5, which x had
+		fr.log = nil
+		p.syncAllFollowers(context.Background())
+		d, a := -1, -1
+		for j, l := range fr.log {
+			if l == "deny "+devStr(five) && d < 0 {
+				d = j
+			}
+			if l == "allow "+devStr(five) && a < 0 {
+				a = j
+			}
+		}
+		if d < 0 || a < 0 || d > a {
+			t.Fatalf("run %d: %v, want x's close of 5 before y's open", i, fr.log)
+		}
 	}
 }
