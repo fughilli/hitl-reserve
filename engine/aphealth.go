@@ -68,9 +68,15 @@ func (m *Manager) apBlocksLocked(u *runner.Unit) bool {
 	return m.apOnLocked() && m.ap.Down() && m.unitNeedsAPLocked(u)
 }
 
-// noteAPGrantLocked records demand on the AP: reservation id was granted units.
-func (m *Manager) noteAPGrantLocked(id string, units []*runner.Unit, now time.Time) {
-	if !m.apOnLocked() {
+// noteAPGrantLocked records demand on the AP: reservation r was granted units.
+// Only CI's grants are demand. A CI test on an AP unit nearly always joins the
+// AP; a dev reservation may do anything with its boards, and one person's bench
+// work joining boards to another network read a healthy AP as down (rig-1
+// 2026-12-28 08:54Z: four dev grants of two boards; the rig's units stayed
+// unservable for 46 minutes and two CI runs failed). A dev DUT that does join
+// still counts as evidence that the AP works (knownAPMACsLocked).
+func (m *Manager) noteAPGrantLocked(r *api.Reservation, units []*runner.Unit, now time.Time) {
+	if !m.apOnLocked() || r.Priority == api.PriorityDev {
 		return
 	}
 	var macs []string
@@ -79,7 +85,7 @@ func (m *Manager) noteAPGrantLocked(id string, units []*runner.Unit, now time.Ti
 			macs = append(macs, unitMACs(u)...)
 		}
 	}
-	m.ap.Granted(id, now, macs)
+	m.ap.Granted(r.ID, now, macs)
 }
 
 // unitMACs are the Wi-Fi MACs u's boards join with (health.DUTMACs of each
