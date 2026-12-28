@@ -581,6 +581,11 @@ The catalog is declarative JSON. The four hardware scenarios in one file:
   queuing it; `--schedule-log PATH` appends the plan as JSON lines for a log
   shipper. Both 404 with the planner off. Metrics: `hitl_planner_mode`,
   `hitl_plan_slip_seconds_{sum,count}`, `hitl_plan_early_starts_total`.
+- **Reservation history** (`GET /journal?days=8`, 1 to 14 days): the daemon's own
+  reserve, active and release lines from the host's journal (`journalctl -o short-iso`
+  format), and nothing else from it, so a demand report needs no login on the host. A
+  failed read is an error status, never a short answer; one read runs at a time (429).
+  Hosts without `journalctl` (macOS) answer 503.
 - **Schedule metrics** (`GET /metrics/schedule`, every planner mode): the plan as
   a few Prometheus series for the live schedule view, small enough to scrape every
   5 s from the rig's own Alloy (no other host involved): `hitl_schedule_event{unit,

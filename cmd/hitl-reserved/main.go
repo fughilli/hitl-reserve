@@ -637,6 +637,7 @@ func routes(ctx context.Context, mgr *engine.Manager, reg *shared.Registry, work
 	mux := http.NewServeMux()
 	wifiRoutes(mux, mgr, stations)
 	adminRoutes(ctx, mux, mgr, adminToken)
+	journalRoutes(mux, readJournal)
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
