@@ -305,4 +305,8 @@ type CaptureStats struct {
 	Acquisitions map[string]uint64
 	// Second acquisitions after an abort, by result: ok or aborted.
 	Reacquired map[string]uint64
+	// The same for the timing op (streamed, untriggered): acquisitions by
+	// result ok, aborted (no samples), error; and its second acquisitions.
+	TimingAcquisitions map[string]uint64
+	TimingReacquired   map[string]uint64
 }

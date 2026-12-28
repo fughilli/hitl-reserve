@@ -16,43 +16,70 @@ type captureStatser interface {
 	Stats() analyzer.CaptureStats
 }
 
-// writeAnalyzerMetrics emits each analyzer's capture counters: acquisitions by
-// result (ok / aborted / no_trigger / error) and the second acquisitions after an
-// abort by result (ok / aborted / error). An abort is never retried without
-// showing up here, per rig.
+// writeAnalyzerMetrics emits each analyzer's counters, per op (capture, timing):
+// acquisitions by result (ok / aborted / no_trigger / error) and the second
+// acquisitions after an abort by result (ok / aborted / error). An abort is never
+// retried without showing up here, per rig.
 func writeAnalyzerMetrics(w io.Writer, host, workspace string, reg *shared.Registry) {
-	mw := metrics.NewWriter(w)
+	type sample struct {
+		v      float64
+		labels []metrics.Label
+	}
+	var acqS, reacqS []sample // each family's samples together (text format)
 	for _, b := range reg.List() {
 		cs, ok := b.(captureStatser)
 		if !ok || !b.Present() {
 			continue
 		}
 		st := cs.Stats()
-		l := func(result string) []metrics.Label {
-			return []metrics.Label{{Name: "host", Value: host}, {Name: "workspace", Value: workspace},
-				{Name: "resource", Value: cs.Name()}, {Name: "result", Value: result}}
-		}
-		// Always emit the main results, so a dashboard sees zeros rather than gaps.
-		for _, r := range []string{"ok", "aborted", "no_trigger", "error"} {
-			if _, seen := st.Acquisitions[r]; !seen {
-				st.Acquisitions[r] = 0
+		for _, op := range []struct {
+			name       string
+			acq, reacq map[string]uint64
+			results    []string
+		}{
+			{"capture", st.Acquisitions, st.Reacquired, []string{"ok", "aborted", "no_trigger", "error"}},
+			{"timing", st.TimingAcquisitions, st.TimingReacquired, []string{"ok", "aborted", "error"}},
+		} {
+			l := func(result string) []metrics.Label {
+				return []metrics.Label{{Name: "host", Value: host}, {Name: "workspace", Value: workspace},
+					{Name: "resource", Value: cs.Name()}, {Name: "op", Value: op.name}, {Name: "result", Value: result}}
+			}
+			acq, reacq := map[string]uint64{}, map[string]uint64{}
+			for k, v := range op.acq {
+				acq[k] = v
+			}
+			for k, v := range op.reacq {
+				reacq[k] = v
+			}
+			// Always emit the main results, so a dashboard sees zeros rather than gaps.
+			for _, r := range op.results {
+				if _, seen := acq[r]; !seen {
+					acq[r] = 0
+				}
+			}
+			for _, r := range []string{"ok", "aborted"} {
+				if _, seen := reacq[r]; !seen {
+					reacq[r] = 0
+				}
+			}
+			for _, r := range sortedKeys(acq) {
+				acqS = append(acqS, sample{float64(acq[r]), l(r)})
+			}
+			for _, r := range sortedKeys(reacq) {
+				reacqS = append(reacqS, sample{float64(reacq[r]), l(r)})
 			}
 		}
-		for _, r := range []string{"ok", "aborted"} {
-			if _, seen := st.Reacquired[r]; !seen {
-				st.Reacquired[r] = 0
-			}
-		}
-		for _, r := range sortedKeys(st.Acquisitions) {
-			mw.Counter("hitl_analyzer_acquisitions_total",
-				"Triggered logic-analyzer acquisitions by result: ok, aborted (sigrok exited 0 with no samples), no_trigger (the line never moved before the deadline), error.",
-				float64(st.Acquisitions[r]), l(r)...)
-		}
-		for _, r := range sortedKeys(st.Reacquired) {
-			mw.Counter("hitl_analyzer_reacquired_total",
-				"Second acquisitions the analyzer broker ran after an aborted one, by result.",
-				float64(st.Reacquired[r]), l(r)...)
-		}
+	}
+	mw := metrics.NewWriter(w)
+	for _, x := range acqS {
+		mw.Counter("hitl_analyzer_acquisitions_total",
+			"Logic-analyzer acquisitions by op (capture: triggered; timing: streamed) and result: ok, aborted (sigrok exited 0 with no samples), no_trigger (capture: the line never moved before the deadline), error.",
+			x.v, x.labels...)
+	}
+	for _, x := range reacqS {
+		mw.Counter("hitl_analyzer_reacquired_total",
+			"Second acquisitions the analyzer broker ran after an aborted one, by op and result.",
+			x.v, x.labels...)
 	}
 }
 
