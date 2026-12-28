@@ -235,17 +235,31 @@ var killEnv = func(ctx context.Context, p *PodmanRunner, id string) error {
 func (p *PodmanRunner) CheckBoards(ctx context.Context, id string) error {
 	p.mu.Lock()
 	b, ok := p.bound[id]
+	f := p.follow[id]
+	late := p.late[id]
+	delete(p.late, id)
 	p.mu.Unlock()
-	if !ok {
-		return nil
+	var mm *BoardMismatchError
+	switch {
+	case late != nil:
+		mm = late // a background sync already cut it
+	case f != nil:
+		// Followed ttys: the follower re-checks and moves the nodes; the fixed
+		// bindings' node names are stale once a board has moved.
+		mm = p.syncFollow(id, f)
+	case ok:
+		mm = checkBindings(b.Unit, b.Boards)
 	}
-	mm := checkBindings(b.Unit, b.Boards)
 	if mm == nil {
 		return nil
 	}
 	p.unbind(id)
+	p.unfollow(id)
 	p.stopUSBSync(id)
 	log.Printf("podman: %s: %v", containerName(id), mm)
+	if late != nil {
+		return mm
+	}
 	if err := killEnv(ctx, p, id); err != nil {
 		log.Printf("podman: %s: kill after board mismatch: %v (release removes it)", containerName(id), err)
 	}

@@ -46,6 +46,9 @@ type ttyPlan struct {
 	devices []string
 	links   map[string]string
 	renames map[string]string
+	// rename is false when the unit's catalog paths and host names collide, so
+	// every tty kept its catalog mapping.
+	rename bool
 }
 
 // isHostTTY reports whether p is a top-level /dev tty node (/dev/ttyACM2,
@@ -83,6 +86,7 @@ func planDevices(devs []resolvedDevice) ttyPlan {
 			break
 		}
 	}
+	plan.rename = rename
 
 	for _, d := range devs {
 		switch {

@@ -524,6 +524,22 @@ The catalog is declarative JSON. The four hardware scenarios in one file:
   rig-down, naming both serials; it never carries on with the other board
   (`hitl_board_mismatch_failures_total`). Bindings are saved with the environment,
   so a restarted daemon keeps checking them.
+- **Following a board's tty (`--follow-tty`, off by default).** A board that
+  re-enumerates while its old tty is still held open comes back under a new
+  number (ttyACM6 -> ttyACM5), and a fixed device node then points at nothing (a
+  "silent" board that is in fact running) or, once another board takes the old
+  number, at that board. With `--follow-tty` the environment follows the board by
+  its USB interface (port) and serial instead: `HITL_TTY` (and every env value
+  that named the tty) is the stable link `/dev/hitl/serial-<component>`, the
+  catalog path and by-id path point at it, and the node behind it is kept under
+  the board's current host kernel name, written by the daemon through
+  `/proc/<pid>/root/dev` (the environment has `--cap-drop mknod`; the device
+  cgroup allows the tty major). A node is removed as soon as its tty vanishes
+  (kernel uevent, plus the 1 s check), before the kernel can hand that number to
+  another board; a new node is made only for a tty whose interface and serial are
+  the board's. A check that finds a held node already on another board still cuts
+  and fails the reservation as above. When a board comes back under a new name the
+  daemon logs which processes still held the old node. Not with `--privileged`.
 - **`pin_only`** keeps scarce/fragile units (e.g. the one network device) out of
   bare "any unit" / capability-only requests; reach them with `--unit`/`--type`.
 - **`discovery`** layers runtime-detected units on top of the static catalog: USB

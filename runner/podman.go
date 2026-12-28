@@ -74,6 +74,12 @@ type PodmanConfig struct {
 	// Empty = "iptables" on PATH, else /run/current-system/sw/bin/iptables (NixOS);
 	// "none" disables the check.
 	Iptables string
+	// FollowTTY makes each environment follow its boards' serial ttys across
+	// re-enumeration instead of holding fixed tty numbers (see ttyfollow.go):
+	// HITL_TTY becomes a stable /dev/hitl/serial-<component> link, the node behind
+	// it moves with the board, and a node is never left on a number another board
+	// can take. Not with Privileged (whole host /dev).
+	FollowTTY bool
 }
 
 // PodmanRunner implements Runner by shelling out to podman.
@@ -86,6 +92,11 @@ type PodmanRunner struct {
 	// bound holds each environment's board bindings (boardbind.go), checked by
 	// CheckBoards. Dropped on Stop.
 	bound map[string]boundEnv
+	// follow holds each environment's tty follower (FollowTTY), and late the
+	// mismatch a background sync found, for CheckBoards to report.
+	follow     map[string]*ttyFollower
+	late       map[string]*BoardMismatchError
+	followOnce sync.Once
 }
 
 // NewPodman builds a PodmanRunner, filling defaults.
@@ -102,7 +113,8 @@ func NewPodman(cfg PodmanConfig) *PodmanRunner {
 	if cfg.Iptables == "" {
 		cfg.Iptables = findIptables()
 	}
-	return &PodmanRunner{cfg: cfg, usbSync: map[string]func(){}, bound: map[string]boundEnv{}}
+	return &PodmanRunner{cfg: cfg, usbSync: map[string]func(){}, bound: map[string]boundEnv{},
+		follow: map[string]*ttyFollower{}, late: map[string]*BoardMismatchError{}}
 }
 
 // containerName is deterministic per reservation so Stop/Cleanup can find it.
@@ -185,6 +197,7 @@ func (p *PodmanRunner) Start(ctx context.Context, id, owner, sshKey string, unit
 	env := map[string]string{}
 	var ttys, deviceArgs []string
 	var devs []resolvedDevice
+	var devComps []string // the component of each devs entry
 	var addresses []string
 	names := make([]string, 0, len(unit.Components))
 	for _, c := range unit.Components {
@@ -213,6 +226,7 @@ func (p *PodmanRunner) Start(ctx context.Context, id, owner, sshKey string, unit
 			}
 			if rd, ok := resolveDevice(d); ok {
 				devs = append(devs, rd)
+				devComps = append(devComps, c.Name)
 			} else {
 				log.Printf("podman: device %q not present, skipping", d)
 			}
@@ -232,8 +246,20 @@ func (p *PodmanRunner) Start(ctx context.Context, id, owner, sshKey string, unit
 		env[k] = v
 	}
 	// Serial ttys keep their host kernel name (see ttyname.go); env that named the
-	// catalog path follows the rename.
+	// catalog path follows the rename. With FollowTTY the env names a stable link
+	// instead, and the node behind it follows the board (ttyfollow.go).
+	var fp *followPlan
+	if p.cfg.FollowTTY && !p.cfg.Privileged {
+		fp = planFollow(unit.Name, devs, devComps, boards)
+	}
 	plan := planDevices(devs)
+	if fp != nil {
+		plan = ttyPlan{devices: fp.devices, renames: fp.renames}
+		for _, m := range fp.majors {
+			deviceArgs = append(deviceArgs, "--device-cgroup-rule", fmt.Sprintf("c %d:* rwm", m))
+		}
+		deviceArgs = append(deviceArgs, "--cap-drop", "mknod")
+	}
 	for _, arg := range plan.devices {
 		deviceArgs = append(deviceArgs, "--device", arg)
 	}
@@ -257,6 +283,17 @@ func (p *PodmanRunner) Start(ctx context.Context, id, owner, sshKey string, unit
 		return nil, fmt.Errorf("start: %w (%s)", err, out)
 	}
 	p.bind(id, boundEnv{Unit: unit.Name, Boards: boards})
+	if fp != nil {
+		// Fail closed: an environment whose nodes can't be kept on its boards is
+		// not handed out.
+		if err := p.startFollow(lctx, id, fp.follower); err != nil {
+			p.unbind(id)
+			p.stopUSBSync(id)
+			_, _ = p.podman(lctx, "rm", "-f", name)
+			_ = os.RemoveAll(filepath.Join(p.cfg.StateDir, id))
+			return nil, fmt.Errorf("start: serial tty follow: %w", err)
+		}
+	}
 	// The catalog's tty names (and the host by-id symlinks) as symlinks to the host
 	// kernel names. Best-effort: on failure the catalog paths stay plain nodes.
 	if script := linkScript(plan.links); script != "" {
@@ -391,6 +428,7 @@ func (p *PodmanRunner) stopUSBSync(id string) {
 func (p *PodmanRunner) Stop(ctx context.Context, id string) error {
 	p.stopUSBSync(id)
 	p.unbind(id)
+	p.unfollow(id)
 	name := containerName(id)
 	lctx, cancel := lifecycleCtx(ctx)
 	defer cancel()
@@ -470,6 +508,11 @@ func (p *PodmanRunner) Adopt(ctx context.Context, id string, unit Unit) error {
 		return err
 	} else {
 		p.bind(id, boundEnv{Unit: unit.Name, Boards: boards})
+	}
+	if f, ok := loadFollow(p.cfg.StateDir, id); ok {
+		if err := p.startFollow(ctx, id, f); err != nil {
+			return fmt.Errorf("container %s: serial tty follow: %w", name, err)
+		}
 	}
 	destDir := filepath.Join(p.cfg.StateDir, id, "usb", "bus", "usb")
 	if _, err := os.Stat(destDir); err == nil {
