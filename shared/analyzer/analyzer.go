@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fughilli/hitl-reserve/api"
@@ -76,6 +78,11 @@ type Config struct {
 	// "assume present" (unit tests); production passes a real probe (e.g. a sysfs USB
 	// scan) so a host with the driver configured but no instrument stays dormant.
 	HardwareProbe func() bool
+	// SysfsUSB is the sysfs USB device directory an abort report reads the bus
+	// picture from (default /sys/bus/usb/devices; tests point it at a fake tree).
+	SysfsUSB string
+	// Logf receives the abort log lines (default log.Printf).
+	Logf func(format string, args ...any)
 }
 
 // Broker owns the single shared analyzer and serializes captures on it.
@@ -85,6 +92,15 @@ type Broker struct {
 	mu      sync.Mutex   // exactly one capture at a time on the one instrument
 	mapMu   sync.RWMutex // guards cfg.Map
 	present bool
+
+	waiting atomic.Int32 // requests waiting on mu (abort reports)
+
+	statMu    sync.Mutex // guards the fields below
+	acq       map[string]uint64
+	reacq     map[string]uint64
+	lastOp    string            // the previous op on the instrument, e.g. "capture c6-a"
+	lastOpEnd time.Time         // when it released the instrument
+	ttyUnit   map[string]string // tty node name -> unit (NoteUnitTTYs)
 }
 
 // New builds a broker, filling defaults. A dormant broker (empty Driver, or a
@@ -114,6 +130,12 @@ func New(cfg Config) *Broker {
 	if cfg.Map == nil {
 		cfg.Map = map[string]UnitMap{}
 	}
+	if cfg.SysfsUSB == "" {
+		cfg.SysfsUSB = "/sys/bus/usb/devices"
+	}
+	if cfg.Logf == nil {
+		cfg.Logf = log.Printf
+	}
 	if cfg.MapPath != "" {
 		if persisted, err := loadMapFile(cfg.MapPath); err == nil {
 			for k, v := range persisted {
@@ -125,7 +147,8 @@ func New(cfg Config) *Broker {
 	if present && cfg.HardwareProbe != nil {
 		present = cfg.HardwareProbe()
 	}
-	return &Broker{cfg: cfg, name: cfg.Name, present: present}
+	return &Broker{cfg: cfg, name: cfg.Name, present: present,
+		acq: map[string]uint64{}, reacq: map[string]uint64{}, ttyUnit: map[string]string{}}
 }
 
 // Name implements shared.Broker.
@@ -256,6 +279,10 @@ type CaptureResult struct {
 	// from the same acquisition (the primary first, mirroring Pixels). Only the
 	// primary channel triggers, so another channel's frame may be cut short.
 	Channels []CaptureChannel `json:"channels,omitempty"`
+	// Reacquired is set when the first acquisition aborted (no samples) and the
+	// second one produced this result: the first one's report, so the client can
+	// log it. Counted in CaptureStats either way.
+	Reacquired *AbortReport `json:"reacquired,omitempty"`
 }
 
 // CaptureChannel is one channel's decode in a multi-channel ws2812 capture.
@@ -325,8 +352,11 @@ func (b *Broker) capture(ctx context.Context, req CaptureRequest) (*CaptureResul
 		samples = b.cfg.Samples
 	}
 
+	b.waiting.Add(1)
 	b.mu.Lock()
+	b.waiting.Add(-1)
 	defer b.mu.Unlock()
+	defer b.noteOp("capture", req.Unit)
 
 	dir, err := os.MkdirTemp("", "hitl-capture-")
 	if err != nil {
@@ -335,13 +365,29 @@ func (b *Broker) capture(ctx context.Context, req CaptureRequest) (*CaptureResul
 	defer os.RemoveAll(dir)
 	srPath := filepath.Join(dir, "capture.sr")
 
-	if err := b.captureToSR(ctx, srPath, m, samples); err != nil {
+	// An abort (no samples) is logged, counted, and acquired once more; a second
+	// abort fails with both reports. See abort.go.
+	first, err := b.acquire(ctx, srPath, req.Unit, m, samples)
+	if err != nil {
 		return nil, err
 	}
-	if fi, err := os.Stat(srPath); err != nil || fi.Size() == 0 {
-		return nil, errNoTrigger(m)
+	if first != nil {
+		b.cfg.Logf("analyzer %s: acquisition aborted, acquiring again: %s", b.name, first.JSON())
+		_ = os.Remove(srPath)
+		second, err := b.acquire(ctx, srPath, req.Unit, m, samples)
+		if err != nil {
+			b.count(b.reacq, "error")
+			return nil, fmt.Errorf("acquisition aborted (no samples from the analyzer: %s); acquiring again failed: %w", first, err)
+		}
+		if second != nil {
+			b.count(b.reacq, "aborted")
+			b.cfg.Logf("analyzer %s: acquisition aborted again: %s", b.name, second.JSON())
+			return nil, fmt.Errorf("acquisition aborted twice: the analyzer returned no samples, not a finding about the line. first: %s. second: %s", first, second)
+		}
+		b.count(b.reacq, "ok")
+		b.cfg.Logf("analyzer %s: second acquisition after the abort succeeded", b.name)
 	}
-	res := &CaptureResult{Unit: req.Unit, Protocol: string(m.Protocol), SampleRate: b.SampleRateHz()}
+	res := &CaptureResult{Unit: req.Unit, Protocol: string(m.Protocol), SampleRate: b.SampleRateHz(), Reacquired: first}
 	if m.Protocol == ProtocolSPIRaw {
 		data, err := b.decodeSRBytes(ctx, srPath, m)
 		if err != nil {
@@ -423,9 +469,9 @@ func (b *Broker) SetMap(m map[string]UnitMap) error {
 
 // captureToSR arms a rising-edge trigger on the unit's primary channel and
 // captures `samples` samples of its channel subset to srPath.
-func (b *Broker) captureToSR(ctx context.Context, srPath string, m UnitMap, samples int) error {
+func (b *Broker) captureToSR(ctx context.Context, srPath string, m UnitMap, samples int) (*sigrokRun, error) {
 	if len(m.Channels) == 0 {
-		return errors.New("no analyzer channels mapped for this unit")
+		return nil, errors.New("no analyzer channels mapped for this unit")
 	}
 	// captureratio keeps a slice of samples BEFORE the trigger. We trigger on the
 	// first RISING edge of the line, but a WS2812 bit begins with a rising edge —
@@ -452,13 +498,127 @@ func (b *Broker) captureToSR(ctx context.Context, srPath string, m UnitMap, samp
 	}
 	cctx, cancel := context.WithTimeout(ctx, b.cfg.CaptureTimeout+window)
 	defer cancel()
-	if out, err := runCmd(cctx, b.cfg.SigrokCLI, args...); err != nil {
+	run := runSplit(cctx, b.cfg.SigrokCLI, args...)
+	run.window = window
+	if run.err != nil {
 		if ctx.Err() == nil && errors.Is(cctx.Err(), context.DeadlineExceeded) {
-			return fmt.Errorf("%w after %s", errNoTrigger(m), b.cfg.CaptureTimeout+window)
+			return run, fmt.Errorf("%w after %s", errNoTrigger(m), b.cfg.CaptureTimeout+window)
 		}
-		return fmt.Errorf("sigrok capture: %w: %s", err, out)
+		return run, fmt.Errorf("sigrok capture: %w: %s", run.err, oneLine(run.stdout+" "+run.stderr))
 	}
-	return nil
+	return run, nil
+}
+
+// sigrokRun is one sigrok-cli invocation's outcome, stdout and stderr kept apart.
+type sigrokRun struct {
+	exit           int
+	stdout, stderr string
+	took, window   time.Duration
+	err            error
+}
+
+func runSplit(ctx context.Context, bin string, args ...string) *sigrokRun {
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.WaitDelay = 2 * time.Second
+	var so, se strings.Builder
+	cmd.Stdout, cmd.Stderr = &so, &se
+	t0 := time.Now()
+	err := cmd.Run()
+	r := &sigrokRun{stdout: so.String(), stderr: se.String(), took: time.Since(t0), err: err}
+	if cmd.ProcessState != nil {
+		r.exit = cmd.ProcessState.ExitCode()
+	}
+	return r
+}
+
+// acquire runs one triggered acquisition into srPath. It returns an AbortReport (and
+// no error) when sigrok exited 0 without samples; an error for a timed-out trigger
+// or a failed sigrok; and (nil, nil) for a capture with samples in it. Every
+// outcome is counted.
+func (b *Broker) acquire(ctx context.Context, srPath, unit string, m UnitMap, samples int) (*AbortReport, error) {
+	before, berr := busSnapshot(b.cfg.SysfsUSB)
+	run, err := b.captureToSR(ctx, srPath, m, samples)
+	if err != nil {
+		if strings.Contains(err.Error(), "never fired") {
+			b.count(b.acq, "no_trigger")
+		} else {
+			b.count(b.acq, "error")
+		}
+		return nil, err
+	}
+	size, data := srContents(srPath)
+	if size > 0 && data != 0 { // data -1: not a zip, left to the decoder as before
+		b.count(b.acq, "ok")
+		return nil, nil
+	}
+	b.count(b.acq, "aborted")
+	after, aerr := busSnapshot(b.cfg.SysfsUSB)
+	rep := &AbortReport{
+		At: time.Now().UTC(), Unit: unit, Channels: append([]string(nil), m.Channels...),
+		ExitCode: run.exit, Stderr: run.stderr, Stdout: oneLine(run.stdout),
+		SRBytes: size, SampleBytes: data,
+		SampleRate: b.cfg.SampleRate, SamplesWanted: samples,
+		RunMs: run.took.Milliseconds(), WindowMs: run.window.Milliseconds(),
+		Waiting: int(b.waiting.Load()), PrevOp: b.prevOp(),
+	}
+	if berr != nil || aerr != nil {
+		rep.BusUnseen = fmt.Sprintf("sysfs unreadable (%v, %v)", berr, aerr)
+	} else {
+		rep.Bus, rep.BusPeers, rep.BusUnseen = busPeers(before, after, b.unitForTTY)
+	}
+	return rep, nil
+}
+
+func (b *Broker) count(m map[string]uint64, result string) {
+	b.statMu.Lock()
+	m[result]++
+	b.statMu.Unlock()
+}
+
+// noteOp records the op that just used the instrument, for the next abort report.
+func (b *Broker) noteOp(op, unit string) {
+	b.statMu.Lock()
+	b.lastOp, b.lastOpEnd = strings.TrimSpace(op+" "+unit), time.Now()
+	b.statMu.Unlock()
+}
+
+func (b *Broker) prevOp() string {
+	b.statMu.Lock()
+	defer b.statMu.Unlock()
+	if b.lastOp == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s, ended %.1f s earlier", b.lastOp, time.Since(b.lastOpEnd).Seconds())
+}
+
+// NoteUnitTTYs tells the broker which tty nodes belong to a unit, so an abort
+// report names the units on the analyzer's bus. Called by discovery's enrich hook.
+func (b *Broker) NoteUnitTTYs(unit string, ttys []string) {
+	b.statMu.Lock()
+	defer b.statMu.Unlock()
+	for _, t := range ttys {
+		b.ttyUnit[filepath.Base(t)] = unit
+	}
+}
+
+func (b *Broker) unitForTTY(tty string) string {
+	b.statMu.Lock()
+	defer b.statMu.Unlock()
+	return b.ttyUnit[tty]
+}
+
+// Stats returns the capture counters (a copy).
+func (b *Broker) Stats() CaptureStats {
+	b.statMu.Lock()
+	defer b.statMu.Unlock()
+	s := CaptureStats{Acquisitions: map[string]uint64{}, Reacquired: map[string]uint64{}}
+	for k, v := range b.acq {
+		s.Acquisitions[k] = v
+	}
+	for k, v := range b.reacq {
+		s.Reacquired[k] = v
+	}
+	return s
 }
 
 // errNoTrigger is the triggered capture's "the line never moved" diagnosis.
