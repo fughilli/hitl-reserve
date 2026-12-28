@@ -70,6 +70,10 @@ type TimingResult struct {
 	// channel (the primary first, mirroring the top-level fields), all on one
 	// sample clock. Absent for a single-channel capture.
 	Channels []*TimingChannel `json:"channels,omitempty"`
+	// Reacquired is set when the first acquisition aborted (sigrok exited 0
+	// with no samples) and the second one produced this result, as for a
+	// capture (CaptureResult.Reacquired). Counted in CaptureStats either way.
+	Reacquired *AbortReport `json:"reacquired,omitempty"`
 }
 
 // TimingChannel is one channel's slice of a multi-channel timing capture. Every
@@ -190,28 +194,72 @@ func (b *Broker) timing(ctx context.Context, req CaptureRequest, o TimingOptions
 		"--samples", strconv.FormatInt(samples, 10),
 		"-O", "binary",
 	}
-	ans := make([]*TimingAnalyzer, len(chans))
-	exs := make([]*EdgeExtractor, len(chans))
-	ws := make([]io.Writer, len(chans))
-	for i := range chans {
-		ans[i] = NewTimingAnalyzer(p)
-		exs[i] = NewEdgeExtractor(unitsize, idx[i], ans[i].Run)
-		ws[i] = exs[i]
+	// One acquisition: fresh analyzers each time, so a retry starts clean.
+	var ans []*TimingAnalyzer
+	acquire := func() (streamStats, int64, *AbortReport, error) {
+		ans = make([]*TimingAnalyzer, len(chans))
+		exs := make([]*EdgeExtractor, len(chans))
+		ws := make([]io.Writer, len(chans))
+		for i := range chans {
+			ans[i] = NewTimingAnalyzer(p)
+			exs[i] = NewEdgeExtractor(unitsize, idx[i], ans[i].Run)
+			ws[i] = exs[i]
+		}
+		sink := ws[0]
+		if len(ws) > 1 {
+			sink = io.MultiWriter(ws...)
+		}
+		before, berr := busSnapshot(b.cfg.SysfsUSB)
+		st, err := streamCmd(ctx, b.cfg.SigrokCLI, args, sink)
+		if err != nil {
+			b.count(b.tacq, "error")
+			return st, 0, nil, err
+		}
+		var got int64
+		for _, ex := range exs {
+			got = ex.Close() // identical for every channel: they read the same stream
+		}
+		if got > 0 {
+			b.count(b.tacq, "ok")
+			return st, got, nil, nil
+		}
+		// sigrok exited 0 with no samples: an abort, as on the capture path.
+		b.count(b.tacq, "aborted")
+		after, aerr := busSnapshot(b.cfg.SysfsUSB)
+		rep := &AbortReport{
+			At: time.Now().UTC(), Unit: req.Unit, Channels: append([]string(nil), chans...),
+			ExitCode: 0, Stderr: strings.TrimSpace(st.stderrTail),
+			SRBytes: -1, SampleBytes: 0, // streamed: no .sr; no sample came back
+			SampleRate: rateStr, SamplesWanted: int(samples),
+			RunMs: st.wall.Milliseconds(), WindowMs: samples * 1000 / int64(rate),
+			Waiting: int(b.waiting.Load()), PrevOp: b.prevOp(),
+		}
+		if berr != nil || aerr != nil {
+			rep.BusUnseen = fmt.Sprintf("sysfs unreadable (%v, %v)", berr, aerr)
+		} else {
+			rep.Bus, rep.BusPeers, rep.BusUnseen = busPeers(before, after, b.unitForTTY)
+		}
+		return st, 0, rep, nil
 	}
-	sink := ws[0]
-	if len(ws) > 1 {
-		sink = io.MultiWriter(ws...)
-	}
-	st, err := streamCmd(ctx, b.cfg.SigrokCLI, args, sink)
+	st, got, first, err := acquire()
 	if err != nil {
 		return nil, err
 	}
-	var got int64
-	for _, ex := range exs {
-		got = ex.Close() // identical for every channel: they read the same stream
-	}
-	if got == 0 {
-		return nil, fmt.Errorf("no samples received from sigrok-cli on %s (%s)", strings.Join(chans, ","), strings.TrimSpace(st.stderrTail))
+	if first != nil {
+		b.cfg.Logf("analyzer %s: timing acquisition aborted, acquiring again: %s", b.name, first.JSON())
+		var second *AbortReport
+		st, got, second, err = acquire()
+		if err != nil {
+			b.count(b.treacq, "error")
+			return nil, fmt.Errorf("acquisition aborted (no samples from the analyzer: %s); acquiring again failed: %w", first, err)
+		}
+		if second != nil {
+			b.count(b.treacq, "aborted")
+			b.cfg.Logf("analyzer %s: timing acquisition aborted again: %s", b.name, second.JSON())
+			return nil, fmt.Errorf("acquisition aborted twice: the analyzer returned no samples on %s, not a finding about the line. first: %s. second: %s", strings.Join(chans, ","), first, second)
+		}
+		b.count(b.treacq, "ok")
+		b.cfg.Logf("analyzer %s: second timing acquisition after the abort succeeded", b.name)
 	}
 
 	blocks := make([]*TimingChannel, len(chans))
@@ -223,6 +271,7 @@ func (b *Broker) timing(ctx context.Context, req CaptureRequest, o TimingOptions
 		Unit: req.Unit, Protocol: string(ProtocolWS2812),
 		Capture: pr.Capture, Summary: pr.Summary, Frames: pr.Frames,
 		FramesListed: pr.FramesListed, FramesTruncated: pr.FramesTruncated, Edges: pr.Edges,
+		Reacquired: first,
 	}
 	if len(blocks) > 1 {
 		out.Channels = blocks

@@ -21,6 +21,7 @@ go_test(
         "abort_test.go",
         "analyzer_test.go",
         "multichannel_test.go",
+        "timing_abort_test.go",
         "timing_bench_test.go",
         "timing_test.go",
     ],

@@ -98,6 +98,8 @@ type Broker struct {
 	statMu    sync.Mutex // guards the fields below
 	acq       map[string]uint64
 	reacq     map[string]uint64
+	tacq      map[string]uint64 // the same for the timing op
+	treacq    map[string]uint64
 	lastOp    string            // the previous op on the instrument, e.g. "capture c6-a"
 	lastOpEnd time.Time         // when it released the instrument
 	ttyUnit   map[string]string // tty node name -> unit (NoteUnitTTYs)
@@ -148,7 +150,8 @@ func New(cfg Config) *Broker {
 		present = cfg.HardwareProbe()
 	}
 	return &Broker{cfg: cfg, name: cfg.Name, present: present,
-		acq: map[string]uint64{}, reacq: map[string]uint64{}, ttyUnit: map[string]string{}}
+		acq: map[string]uint64{}, reacq: map[string]uint64{}, tacq: map[string]uint64{}, treacq: map[string]uint64{},
+		ttyUnit: map[string]string{}}
 }
 
 // Name implements shared.Broker.
@@ -611,14 +614,15 @@ func (b *Broker) unitForTTY(tty string) string {
 func (b *Broker) Stats() CaptureStats {
 	b.statMu.Lock()
 	defer b.statMu.Unlock()
-	s := CaptureStats{Acquisitions: map[string]uint64{}, Reacquired: map[string]uint64{}}
-	for k, v := range b.acq {
-		s.Acquisitions[k] = v
+	cp := func(m map[string]uint64) map[string]uint64 {
+		out := make(map[string]uint64, len(m))
+		for k, v := range m {
+			out[k] = v
+		}
+		return out
 	}
-	for k, v := range b.reacq {
-		s.Reacquired[k] = v
-	}
-	return s
+	return CaptureStats{Acquisitions: cp(b.acq), Reacquired: cp(b.reacq),
+		TimingAcquisitions: cp(b.tacq), TimingReacquired: cp(b.treacq)}
 }
 
 // errNoTrigger is the triggered capture's "the line never moved" diagnosis.

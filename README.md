@@ -408,9 +408,11 @@ takes an `op`:
   device on the analyzer's USB bus submitted during it (named by unit, never by USB
   serial). Then it acquires once more. A recovered abort comes back with the result
   as `"reacquired": {…report…}`. A second abort fails with "acquisition aborted
-  twice" and both reports. Both are counted per rig in
-  `hitl_analyzer_acquisitions_total{result}` (ok, aborted, no_trigger, error) and
-  `hitl_analyzer_reacquired_total{result}` (`shared/analyzer/abort.go`).
+  twice" and both reports. The `timing` op below does the same when its stream
+  ends with no samples. Both ops are counted per rig in
+  `hitl_analyzer_acquisitions_total{op,result}` (op capture or timing; result ok,
+  aborted, no_trigger (capture only), error) and
+  `hitl_analyzer_reacquired_total{op,result}` (`shared/analyzer/abort.go`).
 - `timing` — a long, **untriggered, streamed** capture of a WS2812 line for
   diagnosing transmit glitches (mid-frame stalls, early latches, runt frames).
   sigrok-cli streams raw samples (`-O binary`) into an in-process run-length
