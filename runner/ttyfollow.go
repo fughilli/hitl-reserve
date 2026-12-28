@@ -89,18 +89,21 @@ type followedTTY struct {
 	// has no node, so stray nodes of that major are still swept.
 	TTYMajor int `json:"tty_major,omitempty"`
 
-	lostName string   // the name it had when it vanished, until it is back
-	holders  []string // who still held the old node when it vanished
+	lostName             string   // the name it had when it vanished, until it is back
+	lostMajor, lostMinor int      // its number
+	wantHolders          bool     // holders not looked up yet
+	holders              []string // who still held the old node when it vanished
 }
 
 // ttyFollower keeps one environment's tty nodes on its boards.
 type ttyFollower struct {
 	mu   sync.Mutex
 	unit string
-	// devRoot is the environment's /dev as the host sees it
-	// (/proc/<pid>/root/dev).
-	devRoot string
-	ttys    []*followedTTY
+	// fs is the environment's root (from /proc/<pid>/root, held open so a
+	// recycled pid can't redirect it); gate its tty device gate.
+	fs   envFS
+	gate ttyGate
+	ttys []*followedTTY
 }
 
 // hostTTY is a host tty on a USB interface, as sysfs shows it now.
@@ -163,23 +166,58 @@ func followLink(component string, n int) string {
 	return followLinkDir + "/" + name
 }
 
-// inDev maps an in-environment /dev path to the host's view of it, or "" for a
-// path outside /dev.
-func (f *ttyFollower) inDev(p string) string {
+// envRel maps an in-environment /dev path to a path relative to the
+// environment's root ("/dev/ttyACM5" -> "dev/ttyACM5"), or "" for a path outside
+// /dev.
+func envRel(p string) string {
 	rel, ok := strings.CutPrefix(filepath.Clean(p), "/dev/")
 	if !ok || rel == "" || strings.HasPrefix(rel, "..") {
 		return ""
 	}
-	return filepath.Join(f.devRoot, rel)
+	return "dev/" + rel
+}
+
+// envFS changes files in an environment's root. Every path is relative to that
+// root and resolved inside it (openat2 RESOLVE_IN_ROOT): the environment owns its
+// /dev and can turn any directory there into a symlink, which must never lead the
+// daemon (root on the host) out of it.
+type envFS interface {
+	// mknod makes rel a char device major:minor; rel must not exist.
+	mknod(rel string, major, minor int) error
+	// isNode reports whether rel is itself (no symlink) char device major:minor.
+	isNode(rel string, major, minor int) bool
+	// remove removes rel itself (never what a symlink points at); absent is fine.
+	remove(rel string) error
+	// symlink atomically makes rel a symlink to target, making parent dirs.
+	symlink(rel, target string) error
+	readlink(rel string) (string, error)
+	close()
+}
+
+// ttyGate is the kernel-side gate on which tty device numbers the environment
+// may open at all (a cgroup device program, see ttygate_linux.go). The device
+// node is only the way in; the gate is what makes an old number unusable even
+// through a handle the environment kept (an O_PATH fd, a hard link) after the
+// node was removed.
+type ttyGate interface {
+	// followMajor makes every number of major closed unless allowed.
+	followMajor(major int) error
+	allow(major, minor int) error
+	deny(major, minor int) error
+	close()
 }
 
 // sync brings the environment's nodes in line with where its boards are now.
-// It returns a *BoardMismatchError when a node the environment still had already
-// belonged to another board (the node is removed either way).
+// It returns a *BoardMismatchError when a number the environment still had was
+// already held by a tty that isn't provably its board's (the number is closed
+// and the node removed either way).
 func (f *ttyFollower) sync() (*BoardMismatchError, error) {
+	return f.syncWith(scanTTYs())
+}
+
+func (f *ttyFollower) syncWith(host []hostTTY) (*BoardMismatchError, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	host := scanTTYs()
 	var mm *BoardMismatchError
 	var firstErr error
 	keep := func(err error) {
@@ -188,7 +226,9 @@ func (f *ttyFollower) sync() (*BoardMismatchError, error) {
 		}
 	}
 
-	// Pass 1: take away every node that isn't provably this board's any more.
+	// Pass 1: close every number that isn't provably this board's any more,
+	// then remove its node. Diagnostics come after, so they never delay it.
+	var lost []*followedTTY
 	for _, t := range f.ttys {
 		if t.Name == "" {
 			continue
@@ -200,29 +240,41 @@ func (f *ttyFollower) sync() (*BoardMismatchError, error) {
 			}
 		}
 		if now != nil && now.name == t.Name && now.iface == t.Iface && SameSerial(now.serial, t.Serial) {
-			keep(f.makeNode(t.Name, t.Major, t.Minor)) // still ours; (re)make if missing
+			keep(f.ensureNode(t.Name, t.Major, t.Minor)) // still ours; (re)make if missing
 			continue
 		}
-		if now != nil && now.serial != "" && !SameSerial(now.serial, t.Serial) && mm == nil {
-			mm = &BoardMismatchError{Unit: f.unit, Component: t.Component, Node: "/dev/" + t.Name,
-				Port: now.port, Want: t.Serial, Got: now.serial}
+		if err := f.gate.deny(t.Major, t.Minor); err != nil {
+			keep(fmt.Errorf("close %d:%d: %w", t.Major, t.Minor, err))
 		}
-		t.holders = holdersOf(t.Major, t.Minor)
+		keep(f.fs.remove("dev/" + t.Name))
+		// The number is held by something else: unless it is this board's own port
+		// coming back mid-enumeration (serial not readable yet), the environment
+		// may have reached another board.
+		if now != nil && mm == nil && !(now.iface == t.Iface && now.serial == "") {
+			got := now.serial
+			if got == "" {
+				got = "unknown (interface " + now.iface + ")"
+			}
+			mm = &BoardMismatchError{Unit: f.unit, Component: t.Component, Node: "/dev/" + t.Name,
+				Port: now.port, Want: t.Serial, Got: got}
+		}
 		t.lostName = t.Name
-		t.TTYMajor = t.Major
-		keep(f.removeNode(t.Name))
+		lost = append(lost, t)
+	}
+	for _, t := range lost {
+		// Who still holds it is looked up after every environment's numbers are
+		// closed (scanHolders), not here.
+		t.lostMajor, t.lostMinor, t.wantHolders = t.Major, t.Minor, true
+		t.holders = nil
 		t.Name, t.Major, t.Minor = "", 0, 0
 	}
-	// Any other node with a followed major is not one the environment may keep:
-	// e.g. a hard link it made to a node before the node was removed (links need
-	// no CAP_MKNOD), which would otherwise outlive the board's number.
-	keep(f.sweep())
 	if mm != nil {
-		// Late: don't hand the environment anything more; it is being cut.
+		// Don't hand the environment anything more; it is being cut.
 		return mm, firstErr
 	}
 
-	// Pass 2: expose each board where it is now.
+	// Pass 2: expose each board where it is now: open its number, then make the
+	// node.
 	for _, t := range f.ttys {
 		if t.Name != "" {
 			continue
@@ -236,8 +288,17 @@ func (f *ttyFollower) sync() (*BoardMismatchError, error) {
 		if h == nil {
 			continue // absent or mid-enumeration: no node until it is back
 		}
-		if err := f.makeNode(h.name, h.major, h.minor); err != nil {
+		if err := f.gate.followMajor(h.major); err != nil {
 			keep(err)
+			continue
+		}
+		if err := f.gate.allow(h.major, h.minor); err != nil {
+			keep(fmt.Errorf("open %d:%d: %w", h.major, h.minor, err))
+			continue
+		}
+		if err := f.ensureNode(h.name, h.major, h.minor); err != nil {
+			keep(err)
+			_ = f.gate.deny(h.major, h.minor)
 			continue
 		}
 		t.Name, t.Major, t.Minor = h.name, h.major, h.minor
@@ -245,88 +306,46 @@ func (f *ttyFollower) sync() (*BoardMismatchError, error) {
 		keep(f.point(t))
 		if t.lostName != "" && t.lostName != h.name {
 			held := "nothing found holding it"
+			if t.wantHolders {
+				held = "not looked up (it came back within one check)"
+			}
 			if len(t.holders) > 0 {
 				held = "still held open by " + strings.Join(t.holders, "; ")
 			}
 			log.Printf("podman: %s component %s: board %s re-enumerated as %s (was %s; the old node was %s); followed it",
 				f.unit, t.Component, t.Serial, h.name, t.lostName, held)
 		}
-		t.lostName, t.holders = "", nil
+		t.lostName, t.holders, t.wantHolders = "", nil, false
 	}
 	keep(f.placeAliases())
 	return mm, firstErr
 }
 
-// devNodeMajor reports the major of the device node at p without following a
-// symlink (ok=false for anything else). A package var so tests can recognise
-// their simulated nodes.
-var devNodeMajor = func(p string) (int, bool) {
-	fi, err := os.Lstat(p)
-	if err != nil || fi.Mode()&os.ModeCharDevice == 0 {
-		return 0, false
-	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok {
-		return 0, false
-	}
-	r := uint64(st.Rdev)
-	return int((r>>8)&0xfff | (r>>32)&^0xfff), true
-}
-
-// sweep removes every device node in the environment's /dev whose major is a
-// followed tty's, except the followed ttys' current nodes.
-func (f *ttyFollower) sweep() error {
-	majors := map[int]bool{}
-	current := map[string]bool{}
+// scanHolders looks up who still holds the numbers that vanished since the last
+// call: holding one is what makes the kernel pick a new number for the board.
+func (f *ttyFollower) scanHolders() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	for _, t := range f.ttys {
-		majors[t.Major] = true
-		majors[t.TTYMajor] = true // also while it has no node
-		if t.Name != "" {
-			current[filepath.Join(f.devRoot, t.Name)] = true
+		if t.wantHolders {
+			t.holders = holdersOf(t.lostMajor, t.lostMinor)
+			t.wantHolders = false
 		}
 	}
-	delete(majors, 0)
-	if len(majors) == 0 {
-		return nil
-	}
-	var first error
-	_ = filepath.Walk(f.devRoot, func(p string, fi os.FileInfo, err error) error {
-		if err != nil || current[p] {
-			return nil
-		}
-		if fi.IsDir() && p != f.devRoot && (fi.Name() == "pts" || fi.Name() == "shm" || fi.Name() == "mqueue") {
-			return filepath.SkipDir // other filesystems: a link can't cross into them
-		}
-		if m, ok := devNodeMajor(p); ok && majors[m] {
-			if err := os.Remove(p); err != nil && first == nil {
-				first = err
-			}
-			log.Printf("podman: %s: removed stray tty node %s", f.unit, strings.TrimPrefix(p, f.devRoot))
-		}
-		return nil
-	})
-	return first
 }
 
-// makeNode makes /dev/<name> in the environment as char device major:minor,
+// ensureNode makes /dev/<name> in the environment char device major:minor,
 // replacing whatever else is at that path.
-func (f *ttyFollower) makeNode(name string, major, minor int) error {
-	p := filepath.Join(f.devRoot, name)
-	if st, ok := charDev(p); ok && st == makedev(major, minor) {
+func (f *ttyFollower) ensureNode(name string, major, minor int) error {
+	rel := "dev/" + name
+	if f.fs.isNode(rel, major, minor) {
 		return nil
 	}
-	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+	if err := f.fs.remove(rel); err != nil {
 		return err
 	}
-	if err := mknodChar(p, makedev(major, minor)); err != nil {
-		return fmt.Errorf("mknod %s (%d:%d): %w", p, major, minor, err)
-	}
-	return nil
-}
-
-func (f *ttyFollower) removeNode(name string) error {
-	if err := os.Remove(filepath.Join(f.devRoot, name)); err != nil && !os.IsNotExist(err) {
-		return err
+	if err := f.fs.mknod(rel, major, minor); err != nil {
+		return fmt.Errorf("mknod /%s (%d:%d): %w", rel, major, minor, err)
 	}
 	return nil
 }
@@ -347,12 +366,12 @@ func charDev(p string) (int, bool) {
 
 // point (re)points t's stable link at its current node.
 func (f *ttyFollower) point(t *followedTTY) error {
-	return replaceSymlink(f.inDev(t.Link), relLink(t.Link, "/dev/"+t.Name))
+	return f.fs.symlink(envRel(t.Link), relLink(t.Link, "/dev/"+t.Name))
 }
 
 // placeAliases points every alias at its stable link, except where one of the
-// environment's real nodes now sits on the alias path (a board renamed onto it):
-// the node stays, and the alias comes back once the node moves away.
+// environment's real nodes now sits on the alias path (a board renamed onto
+// it): the node stays, and the alias comes back once the node moves away.
 func (f *ttyFollower) placeAliases() error {
 	nodes := map[string]bool{}
 	for _, t := range f.ttys {
@@ -363,10 +382,14 @@ func (f *ttyFollower) placeAliases() error {
 	var firstErr error
 	for _, t := range f.ttys {
 		for _, a := range t.Aliases {
-			if nodes[filepath.Clean(a)] || f.inDev(a) == "" {
+			if nodes[filepath.Clean(a)] || envRel(a) == "" {
 				continue
 			}
-			if err := replaceSymlink(f.inDev(a), relLink(a, t.Link)); err != nil && firstErr == nil {
+			target := relLink(a, t.Link)
+			if cur, err := f.fs.readlink(envRel(a)); err == nil && cur == target {
+				continue
+			}
+			if err := f.fs.symlink(envRel(a), target); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}
@@ -375,33 +398,13 @@ func (f *ttyFollower) placeAliases() error {
 }
 
 // relLink is the relative symlink target from link to target (both
-// in-environment paths), so it resolves the same inside the environment and from
-// the host through devRoot.
+// in-environment paths).
 func relLink(link, target string) string {
 	r, err := filepath.Rel(filepath.Dir(link), target)
 	if err != nil {
 		return target
 	}
 	return r
-}
-
-// replaceSymlink atomically makes path a symlink to target.
-func replaceSymlink(path, target string) error {
-	if path == "" {
-		return nil
-	}
-	if cur, err := os.Readlink(path); err == nil && cur == target {
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	tmp := path + ".hitl-new"
-	_ = os.Remove(tmp)
-	if err := os.Symlink(target, tmp); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
 }
 
 // holdersOf lists the processes holding char device major:minor open (at most 8),
@@ -476,7 +479,11 @@ type savedFollow struct {
 	TTYs []*followedTTY `json:"ttys"`
 }
 
+var saveMu sync.Mutex
+
 func saveFollow(stateDir, id string, f *ttyFollower) {
+	saveMu.Lock()
+	defer saveMu.Unlock()
 	f.mu.Lock()
 	raw, err := json.Marshal(savedFollow{Unit: f.unit, TTYs: f.ttys})
 	f.mu.Unlock()
@@ -484,8 +491,11 @@ func saveFollow(stateDir, id string, f *ttyFollower) {
 		return
 	}
 	dir := filepath.Join(stateDir, id)
-	if err := os.MkdirAll(dir, 0o700); err == nil {
-		err = os.WriteFile(filepath.Join(dir, followFile), raw, 0o600)
+	if err = os.MkdirAll(dir, 0o700); err == nil {
+		tmp := filepath.Join(dir, followFile+".new")
+		if err = os.WriteFile(tmp, raw, 0o600); err == nil {
+			err = os.Rename(tmp, filepath.Join(dir, followFile))
+		}
 	}
 	if err != nil {
 		log.Printf("podman: %s: tty follow state not saved: %v", id, err)
@@ -579,6 +589,20 @@ func planFollow(unitName string, devs []resolvedDevice, comps []string, boards [
 	if len(fp.follower.ttys) == 0 {
 		return nil
 	}
+	if len(fp.follower.ttys) > 1 {
+		// Several boards: a board renamed onto another one's catalog tty name
+		// would take that path over. Their env names the stable links; leave out
+		// the catalog tty paths (by-id aliases name one board and stay).
+		for _, t := range fp.follower.ttys {
+			var keep []string
+			for _, a := range t.Aliases {
+				if !isHostTTY(a) {
+					keep = append(keep, a)
+				}
+			}
+			t.Aliases = keep
+		}
+	}
 	for m := range majors {
 		fp.majors = append(fp.majors, m)
 	}
@@ -586,49 +610,66 @@ func planFollow(unitName string, devs []resolvedDevice, comps []string, boards [
 	return fp
 }
 
-// envPID is the host pid of an environment's init process.
-var envPID = func(ctx context.Context, p *PodmanRunner, id string) (string, error) {
+// openEnv opens environment id's root and its tty device gate. adopt says the
+// environment was started by an earlier daemon (reuse its gate). A package var
+// so tests can supply fakes.
+var openEnv = func(ctx context.Context, p *PodmanRunner, id string, adopt bool) (envFS, ttyGate, error) {
 	out, err := p.podman(ctx, "inspect", "--format", "{{.State.Pid}}", containerName(id))
 	if err != nil {
-		return "", err
+		return nil, nil, err
 	}
-	pid := strings.TrimSpace(out)
-	if n, err := strconv.Atoi(pid); err != nil || n <= 0 {
-		return "", fmt.Errorf("container %s has no pid (%q)", containerName(id), pid)
+	pid, err := strconv.Atoi(strings.TrimSpace(out))
+	if err != nil || pid <= 0 {
+		return nil, nil, fmt.Errorf("container %s has no pid (%q)", containerName(id), strings.TrimSpace(out))
 	}
-	return pid, nil
+	return openEnvOfPID(pid, adopt)
 }
 
-// startFollow attaches follower f to running environment id: it resolves the
-// environment's /dev, puts the stable links and aliases in place, checks every
-// node, and keeps them current from then on.
-func (p *PodmanRunner) startFollow(ctx context.Context, id string, f *ttyFollower) error {
-	pid, err := envPID(ctx, p, id)
+// startFollow attaches follower f to running environment id: it opens the
+// environment's root and tty gate, opens the boards' current numbers, puts the
+// stable links and aliases in place, checks every node, and keeps them current
+// from then on.
+func (p *PodmanRunner) startFollow(ctx context.Context, id string, f *ttyFollower, adopt bool) error {
+	fs, gate, err := openEnv(ctx, p, id, adopt)
 	if err != nil {
 		return err
 	}
-	f.devRoot = filepath.Join(procRoot, pid, "root", "dev")
+	fail := func(err error) error {
+		fs.close()
+		gate.close()
+		return err
+	}
 	f.mu.Lock()
+	f.fs, f.gate = fs, gate
 	var first error
 	for _, t := range f.ttys {
-		if t.Name != "" {
-			if err := f.point(t); err != nil && first == nil {
-				first = err
+		for _, m := range []int{t.Major, t.TTYMajor} {
+			if m != 0 && first == nil {
+				first = gate.followMajor(m)
 			}
+		}
+		if t.Name != "" && first == nil {
+			first = gate.allow(t.Major, t.Minor)
+		}
+		if t.Name != "" && first == nil {
+			first = f.point(t)
 		}
 	}
 	f.mu.Unlock()
 	if first != nil {
-		return first
+		return fail(first)
 	}
 	mm, err := f.sync()
 	if mm != nil {
-		return mm
+		return fail(mm)
 	}
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	p.mu.Lock()
+	if old := p.follow[id]; old != nil && old != f {
+		old.release()
+	}
 	p.follow[id] = f
 	p.mu.Unlock()
 	saveFollow(p.cfg.StateDir, id, f)
@@ -641,15 +682,38 @@ func (p *PodmanRunner) startFollow(ctx context.Context, id string, f *ttyFollowe
 	return nil
 }
 
+// release closes the follower's handles on the environment.
+func (f *ttyFollower) release() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.fs != nil {
+		f.fs.close()
+	}
+	if f.gate != nil {
+		f.gate.close()
+	}
+	f.fs, f.gate = nil, nil
+}
+
 func (p *PodmanRunner) unfollow(id string) {
 	p.mu.Lock()
+	f := p.follow[id]
 	delete(p.follow, id)
 	p.mu.Unlock()
+	if f != nil {
+		f.release()
+	}
 }
 
 // syncFollow runs one sync of environment id's follower and persists any move.
-func (p *PodmanRunner) syncFollow(id string, f *ttyFollower) *BoardMismatchError {
-	mm, err := f.sync()
+func (p *PodmanRunner) syncFollow(id string, f *ttyFollower, host []hostTTY) *BoardMismatchError {
+	f.mu.Lock()
+	gone := f.fs == nil
+	f.mu.Unlock()
+	if gone {
+		return nil // released (stopped) meanwhile
+	}
+	mm, err := f.syncWith(host)
 	if err != nil {
 		log.Printf("podman: %s: tty follow: %v", containerName(id), err)
 	}
@@ -659,9 +723,16 @@ func (p *PodmanRunner) syncFollow(id string, f *ttyFollower) *BoardMismatchError
 	return mm
 }
 
+// syncFollowOne is CheckBoards' sync of one environment.
+func (p *PodmanRunner) syncFollowOne(id string, f *ttyFollower) *BoardMismatchError {
+	mm := p.syncFollow(id, f, scanTTYs())
+	f.scanHolders()
+	return mm
+}
+
 // followEvents syncs every followed environment as soon as a tty appears or
-// vanishes on the host (a kernel uevent), so a vanished board's node is removed
-// before its number can be handed to another board. CheckBoards' 1 s poll is the
+// vanishes on the host (a kernel uevent), so a vanished board's number is closed
+// before it can be handed to another board. CheckBoards' 1 s poll is the
 // fallback when uevents aren't available.
 func (p *PodmanRunner) followEvents() {
 	kick := make(chan struct{}, 1)
@@ -671,8 +742,9 @@ func (p *PodmanRunner) followEvents() {
 	}
 }
 
-// syncAllFollowers syncs every followed environment; one found late is cut at
-// once and its mismatch kept for CheckBoards to fail the reservation with.
+// syncAllFollowers syncs every followed environment (one sysfs scan for all);
+// one found late is cut at once and its mismatch kept for CheckBoards to fail
+// the reservation with.
 func (p *PodmanRunner) syncAllFollowers(ctx context.Context) {
 	p.mu.Lock()
 	fs := make(map[string]*ttyFollower, len(p.follow))
@@ -680,8 +752,9 @@ func (p *PodmanRunner) syncAllFollowers(ctx context.Context) {
 		fs[id] = f
 	}
 	p.mu.Unlock()
+	host := scanTTYs()
 	for id, f := range fs {
-		mm := p.syncFollow(id, f)
+		mm := p.syncFollow(id, f, host)
 		if mm == nil {
 			continue
 		}
@@ -693,5 +766,9 @@ func (p *PodmanRunner) syncAllFollowers(ctx context.Context) {
 		if err := killEnv(ctx, p, id); err != nil {
 			log.Printf("podman: %s: kill after board mismatch: %v (release removes it)", containerName(id), err)
 		}
+		f.release()
+	}
+	for _, f := range fs {
+		f.scanHolders()
 	}
 }

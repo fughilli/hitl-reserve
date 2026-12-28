@@ -258,7 +258,7 @@ func (p *PodmanRunner) Start(ctx context.Context, id, owner, sshKey string, unit
 		for _, m := range fp.majors {
 			deviceArgs = append(deviceArgs, "--device-cgroup-rule", fmt.Sprintf("c %d:* rwm", m))
 		}
-		deviceArgs = append(deviceArgs, "--cap-drop", "mknod")
+		deviceArgs = append(deviceArgs, "--cap-drop", "mknod", "--label", "hitl.follow=1")
 	}
 	for _, arg := range plan.devices {
 		deviceArgs = append(deviceArgs, "--device", arg)
@@ -286,7 +286,7 @@ func (p *PodmanRunner) Start(ctx context.Context, id, owner, sshKey string, unit
 	if fp != nil {
 		// Fail closed: an environment whose nodes can't be kept on its boards is
 		// not handed out.
-		if err := p.startFollow(lctx, id, fp.follower); err != nil {
+		if err := p.startFollow(lctx, id, fp.follower, false); err != nil {
 			p.unbind(id)
 			p.stopUSBSync(id)
 			_, _ = p.podman(lctx, "rm", "-f", name)
@@ -429,6 +429,9 @@ func (p *PodmanRunner) Stop(ctx context.Context, id string) error {
 	p.stopUSBSync(id)
 	p.unbind(id)
 	p.unfollow(id)
+	p.mu.Lock()
+	delete(p.late, id)
+	p.mu.Unlock()
 	name := containerName(id)
 	lctx, cancel := lifecycleCtx(ctx)
 	defer cancel()
@@ -510,9 +513,14 @@ func (p *PodmanRunner) Adopt(ctx context.Context, id string, unit Unit) error {
 		p.bind(id, boundEnv{Unit: unit.Name, Boards: boards})
 	}
 	if f, ok := loadFollow(p.cfg.StateDir, id); ok {
-		if err := p.startFollow(ctx, id, f); err != nil {
+		if err := p.startFollow(ctx, id, f, true); err != nil {
 			return fmt.Errorf("container %s: serial tty follow: %w", name, err)
 		}
+	} else if lbl, err := p.podman(ctx, "inspect", "--format", "{{index .Config.Labels \"hitl.follow\"}}", name); err == nil && strings.TrimSpace(lbl) == "1" {
+		// Fail closed: it was started following its ttys (its device cgroup
+		// opens the whole tty major), and without the state nothing keeps its
+		// nodes on its boards.
+		return fmt.Errorf("container %s follows its ttys but its follow state is missing", name)
 	}
 	destDir := filepath.Join(p.cfg.StateDir, id, "usb", "bus", "usb")
 	if _, err := os.Stat(destDir); err == nil {

@@ -1,0 +1,270 @@
+//go:build linux && (amd64 || arm64)
+
+package runner
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"unsafe"
+)
+
+const (
+	oPath            = 0x200000 // O_PATH (same on amd64 and arm64)
+	resolveNoMagic   = 0x02     // RESOLVE_NO_MAGICLINKS
+	resolveInRoot    = 0x10     // RESOLVE_IN_ROOT
+	atSymlinkNoFollo = 0x100    // AT_SYMLINK_NOFOLLOW
+)
+
+// openEnvOfPID opens the root of the environment whose init is pid (held as an
+// fd, so a recycled pid can't redirect later writes) and its tty device gate.
+func openEnvOfPID(pid int, adopt bool) (envFS, ttyGate, error) {
+	fs, err := openRootFS(filepath.Join(procRoot, strconv.Itoa(pid), "root"))
+	if err != nil {
+		return nil, nil, err
+	}
+	cg, err := envCgroup(pid)
+	if err != nil {
+		fs.close()
+		return nil, nil, err
+	}
+	gate, err := openBPFGate(cg, adopt)
+	if err != nil {
+		fs.close()
+		return nil, nil, fmt.Errorf("tty gate on %s: %w", cg, err)
+	}
+	return fs, gate, nil
+}
+
+// envCgroup is the cgroup directory covering every process of the environment
+// whose init is pid: its libpod-<id>.scope (crun puts the init in a "container"
+// child, podman exec may use the scope itself), else the init's own cgroup.
+func envCgroup(pid int) (string, error) {
+	raw, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "cgroup"))
+	if err != nil {
+		return "", err
+	}
+	var path string
+	for _, l := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if p, ok := strings.CutPrefix(l, "0::"); ok {
+			path = p
+		}
+	}
+	if path == "" {
+		return "", errors.New("no cgroup v2 path for the environment")
+	}
+	parts := strings.Split(path, "/")
+	for i := len(parts) - 1; i >= 0; i-- {
+		if strings.HasPrefix(parts[i], "libpod-") && strings.HasSuffix(parts[i], ".scope") {
+			path = strings.Join(parts[:i+1], "/")
+			break
+		}
+	}
+	return filepath.Join(cgroupRoot, path), nil
+}
+
+// cgroupRoot is the cgroup v2 mount; a package var for tests.
+var cgroupRoot = "/sys/fs/cgroup"
+
+// rootFS is an envFS over an environment root held open as an O_PATH fd.
+type rootFS struct{ root int }
+
+func openRootFS(path string) (*rootFS, error) {
+	fd, err := syscall.Open(path, oPath|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", path, err)
+	}
+	return &rootFS{root: fd}, nil
+}
+
+type openHow struct{ flags, mode, resolve uint64 }
+
+// openIn opens rel (resolved inside the root; symlinks are followed as if the
+// root were /, and magic /proc links are refused) as an O_PATH directory fd.
+func (r *rootFS) openIn(rel string) (int, error) {
+	if rel == "" || rel == "." {
+		return syscall.Dup(r.root)
+	}
+	p, err := syscall.BytePtrFromString(rel)
+	if err != nil {
+		return -1, err
+	}
+	how := openHow{flags: oPath | syscall.O_DIRECTORY | syscall.O_CLOEXEC, resolve: resolveInRoot | resolveNoMagic}
+	fd, _, e := syscall.Syscall6(sysOpenat2, uintptr(r.root), uintptr(unsafe.Pointer(p)),
+		uintptr(unsafe.Pointer(&how)), unsafe.Sizeof(how), 0, 0)
+	if e != 0 {
+		return -1, e
+	}
+	return int(fd), nil
+}
+
+// parent opens rel's parent directory (making missing directories, inside the
+// root) and returns it with rel's last component.
+func (r *rootFS) parent(rel string, create bool) (int, string, error) {
+	rel = filepath.Clean(rel)
+	if strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, "..") {
+		return -1, "", fmt.Errorf("path %q is not inside the environment", rel)
+	}
+	dir, base := filepath.Dir(rel), filepath.Base(rel)
+	fd, err := r.openIn(dir)
+	if err == nil || !create || !errors.Is(err, syscall.ENOENT) {
+		return fd, base, err
+	}
+	// Make each missing component, each parent opened inside the root.
+	comps := strings.Split(dir, "/")
+	for i := range comps {
+		prefix := strings.Join(comps[:i+1], "/")
+		if fd, err := r.openIn(prefix); err == nil {
+			syscall.Close(fd)
+			continue
+		}
+		pfd, err := r.openIn(filepath.Dir(prefix))
+		if err != nil {
+			return -1, "", err
+		}
+		err = syscall.Mkdirat(pfd, comps[i], 0o755)
+		syscall.Close(pfd)
+		if err != nil && !errors.Is(err, syscall.EEXIST) {
+			return -1, "", err
+		}
+	}
+	fd, err = r.openIn(dir)
+	return fd, base, err
+}
+
+// mknodAt makes a char device node; a package var so tests can stub it (mknod
+// needs CAP_MKNOD).
+var mknodAt = func(dirfd int, name string, dev int) error {
+	if err := syscall.Mknodat(dirfd, name, syscall.S_IFCHR|0o666, dev); err != nil {
+		return err
+	}
+	// 0666 despite the daemon's umask (the environment's user is not root). Not
+	// fchmodat by name: the environment could swap the node for a symlink to a
+	// host file in between. Pin the inode without following, check it is still
+	// our char device, and chmod that inode.
+	fd, err := syscall.Openat(dirfd, name, oPath|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(fd)
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return err
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFCHR || int(st.Rdev) != dev {
+		return fmt.Errorf("%s changed under us", name)
+	}
+	return syscall.Chmod("/proc/self/fd/"+strconv.Itoa(fd), 0o666)
+}
+
+func (r *rootFS) mknod(rel string, major, minor int) error {
+	d, name, err := r.parent(rel, true)
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(d)
+	return mknodAt(d, name, makedev(major, minor))
+}
+
+func (r *rootFS) isNode(rel string, major, minor int) bool {
+	d, name, err := r.parent(rel, false)
+	if err != nil {
+		return false
+	}
+	defer syscall.Close(d)
+	var st syscall.Stat_t
+	p, err := syscall.BytePtrFromString(name)
+	if err != nil {
+		return false
+	}
+	if _, _, e := syscall.Syscall6(sysFstatat, uintptr(d), uintptr(unsafe.Pointer(p)),
+		uintptr(unsafe.Pointer(&st)), atSymlinkNoFollo, 0, 0); e != 0 {
+		return false
+	}
+	return st.Mode&syscall.S_IFMT == syscall.S_IFCHR && int(st.Rdev) == makedev(major, minor)
+}
+
+func (r *rootFS) remove(rel string) error {
+	d, name, err := r.parent(rel, false)
+	if errors.Is(err, syscall.ENOENT) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(d)
+	if err := syscall.Unlinkat(d, name); err != nil && !errors.Is(err, syscall.ENOENT) {
+		return err
+	}
+	return nil
+}
+
+func (r *rootFS) symlink(rel, target string) error {
+	d, name, err := r.parent(rel, true)
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(d)
+	tmp := name + ".hitl-new"
+	_ = syscall.Unlinkat(d, tmp)
+	if err := symlinkat(target, d, tmp); err != nil {
+		return err
+	}
+	return renameat(d, tmp, d, name)
+}
+
+func (r *rootFS) readlink(rel string) (string, error) {
+	d, name, err := r.parent(rel, false)
+	if err != nil {
+		return "", err
+	}
+	defer syscall.Close(d)
+	p, err := syscall.BytePtrFromString(name)
+	if err != nil {
+		return "", err
+	}
+	buf := make([]byte, 4096)
+	n, _, e := syscall.Syscall6(sysReadlinkat, uintptr(d), uintptr(unsafe.Pointer(p)),
+		uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), 0, 0)
+	if e != 0 {
+		return "", e
+	}
+	return string(buf[:n]), nil
+}
+
+func (r *rootFS) close() { syscall.Close(r.root) }
+
+func symlinkat(target string, dirfd int, name string) error {
+	t, err := syscall.BytePtrFromString(target)
+	if err != nil {
+		return err
+	}
+	n, err := syscall.BytePtrFromString(name)
+	if err != nil {
+		return err
+	}
+	if _, _, e := syscall.Syscall(sysSymlinkat, uintptr(unsafe.Pointer(t)), uintptr(dirfd), uintptr(unsafe.Pointer(n))); e != 0 {
+		return e
+	}
+	return nil
+}
+
+func renameat(olddir int, oldname string, newdir int, newname string) error {
+	o, err := syscall.BytePtrFromString(oldname)
+	if err != nil {
+		return err
+	}
+	n, err := syscall.BytePtrFromString(newname)
+	if err != nil {
+		return err
+	}
+	if _, _, e := syscall.Syscall6(sysRenameat2, uintptr(olddir), uintptr(unsafe.Pointer(o)),
+		uintptr(newdir), uintptr(unsafe.Pointer(n)), 0, 0); e != 0 {
+		return e
+	}
+	return nil
+}

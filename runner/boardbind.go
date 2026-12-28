@@ -246,7 +246,7 @@ func (p *PodmanRunner) CheckBoards(ctx context.Context, id string) error {
 	case f != nil:
 		// Followed ttys: the follower re-checks and moves the nodes; the fixed
 		// bindings' node names are stale once a board has moved.
-		mm = p.syncFollow(id, f)
+		mm = p.syncFollowOne(id, f)
 	case ok:
 		mm = checkBindings(b.Unit, b.Boards)
 	}
