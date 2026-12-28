@@ -1214,7 +1214,7 @@ func (m *Manager) reconcileLocked(ctx context.Context) {
 		head.State = api.StateActive
 		head.StartedAt = &now
 		m.noteStartLocked(head.ID, now)
-		m.noteAPGrantLocked(head.ID, units, now)
+		m.noteAPGrantLocked(head, units, now)
 		// Keep the heartbeat-driven expiry: activation is not a sign of life. Granting
 		// a fresh lease here let a waiter whose client died while queued (a cancelled
 		// CI job) hold the unit for one more full lease with nobody on it — on the

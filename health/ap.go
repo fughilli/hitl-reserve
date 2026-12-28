@@ -16,7 +16,8 @@ package health
 //   - the interface: `iw dev IFACE info` must succeed and say "type AP". A
 //     missing interface or one no longer in AP mode fails. A missing iw binary
 //     is not a failure: the AP is then not judged at all (logged once).
-//   - demand without supply: every grant of a unit that needs the AP is demand,
+//   - demand without supply: every CI grant of a unit that needs the AP is
+//     demand (dev grants are not: see engine.noteAPGrantLocked),
 //     keyed by the granted DUTs' own MACs (an ESP32's USB serial is its base
 //     MAC; its Wi-Fi MACs are base+0..3). A grant is met once one of those MACs
 //     shows as an authorized station that joined after the grant (`iw dev IFACE
