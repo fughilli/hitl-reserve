@@ -35,3 +35,9 @@ jobs:
         run: go vet ./...
       - name: go test
         run: go test -race -count=1 ./...
+      # The container-to-board filter against a real kernel, in network namespaces.
+      - name: dutnet kernel test
+        run: |
+          sudo modprobe -a nf_tables nft_ct nft_masq nft_reject_ipv4 bridge veth || true
+          go test -c -o /tmp/dutnet.test ./dutnet
+          sudo env "PATH=$PATH" DUTNET_KERNEL=1 /tmp/dutnet.test -test.v -test.run Kernel

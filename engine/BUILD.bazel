@@ -9,6 +9,7 @@ go_library(
         "devyield.go",
         "domains.go",
         "engine.go",
+        "envs.go",
         "health.go",
         "limits.go",
         "persist.go",

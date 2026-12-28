@@ -31,6 +31,7 @@ import (
 	"github.com/fughilli/hitl-reserve/autocap"
 	"github.com/fughilli/hitl-reserve/catalog"
 	"github.com/fughilli/hitl-reserve/discovery"
+	"github.com/fughilli/hitl-reserve/dutnet"
 	"github.com/fughilli/hitl-reserve/engine"
 	"github.com/fughilli/hitl-reserve/health"
 	"github.com/fughilli/hitl-reserve/identity"
@@ -214,6 +215,9 @@ func main() {
 	healthAPGrace := flag.Duration("health-ap-grace", health.DefaultAPGrace, "time a granted unit has to flash, boot and join the AP before its reservation counts as unmet demand (--health-ap)")
 	healthAPMinDemand := flag.Int("health-ap-min-demand", health.DefaultAPMinDemand, "unmet reservations (granted, past --health-ap-grace, nothing joined since) that fail an AP sample (--health-ap)")
 	healthSerialOpen := flag.Bool("health-serial-open", true, "the USB probe also opens and closes the board's tty (O_NONBLOCK; raises and drops DTR/RTS together, which never resets an ESP32 USB-Serial-JTAG board). A component with probe \"presence\" is never opened.")
+	dutNet := flag.String("dut-net-filter", dutnet.ModeOff, `keep each reservation's container on its own boards on the --wifi-iface subnet (package dutnet; podman bridge networking only): "enforce" refuses connections to a board another reservation holds or nobody holds; "observe" only logs what enforce would refuse; "off". Any failure of the filter allows the traffic and is logged`)
+	dutNetUnknown := flag.String("dut-net-unknown", dutnet.UnknownAllow, `what --dut-net-filter does with an address on that subnet that no unit or claim is known to own (e.g. firmware on a random MAC): "allow" (logged) or "deny" (dropped and logged)`)
+	nftBin := flag.String("nft", "nft", "nft binary (for --dut-net-filter)")
 	var mounts stringList
 	flag.Var(&mounts, "mount", "extra bind mount for every reservation environment, 'host[:container][:opts]' (repeatable). A host path that doesn't exist at start is skipped, so an optional host resource (e.g. a dbus socket) never breaks a rig that lacks it.")
 	flag.Parse()
@@ -490,6 +494,13 @@ func main() {
 		stations = wifi.New(*wifiIface, leases, *iwBin)
 		log.Printf("wifi: station stats enabled (iface=%s leases=%s)", *wifiIface, leases)
 	}
+	guard, err := newDutGuard(dutNetConfig{Mode: *dutNet, Unknown: *dutNetUnknown, NFT: *nftBin, StateDir: *stateDir, HostNet: *netHost}, mgr, run, stations)
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+	if guard != nil {
+		go guard.Run(ctx)
+	}
 	var autocapDone chan struct{}
 	switch *autocapMode {
 	case autocap.ModeOff:
@@ -502,7 +513,7 @@ func main() {
 	default:
 		log.Fatalf("unknown --autocap %q (want advisory|off)", *autocapMode)
 	}
-	srv := &http.Server{Addr: *addr, Handler: routes(ctx, mgr, res.Registry, ws, idResolver, stations, adminToken)}
+	srv := &http.Server{Addr: *addr, Handler: routes(ctx, mgr, res.Registry, ws, idResolver, stations, adminToken, guard)}
 	go func() {
 		<-ctx.Done()
 		sc, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -620,7 +631,7 @@ func sortStrings(s []string) {
 	}
 }
 
-func routes(ctx context.Context, mgr *engine.Manager, reg *shared.Registry, workspace string, idResolver *identity.Resolver, stations *wifi.Stations, adminToken string) http.Handler {
+func routes(ctx context.Context, mgr *engine.Manager, reg *shared.Registry, workspace string, idResolver *identity.Resolver, stations *wifi.Stations, adminToken string, guard *dutnet.Guard) http.Handler {
 	mux := http.NewServeMux()
 	wifiRoutes(mux, mgr, stations)
 	adminRoutes(ctx, mux, mgr, adminToken)
@@ -650,6 +661,7 @@ func routes(ctx context.Context, mgr *engine.Manager, reg *shared.Registry, work
 		snap := mgr.Metrics()
 		writeMetrics(w, snap, metrics.ReadHost())
 		writeAnalyzerMetrics(w, snap.Host, snap.Workspace, reg)
+		writeDutNetMetrics(w, snap.Host, snap.Workspace, guard)
 	})
 
 	// The plan as a few Prometheus series (schedule_metrics.go): scraped every few

@@ -27,7 +27,7 @@ func TestAutocapDriverIsAdvisoryOnly(t *testing.T) {
 	ctx := context.Background()
 	mgr := engine.New("rig", time.Hour, noopRunner{}, engine.WithStateDir(dir), engine.WithMaxConcurrent(2), engine.WithWorkspace("ws"),
 		engine.WithUnits([]runner.Unit{{Name: "a", Type: "esp32c6"}, {Name: "b", Type: "esp32c6"}, {Name: "c", Type: "esp32c6"}}))
-	srv := httptest.NewServer(routes(ctx, mgr, shared.NewRegistry(), "ws", identity.New(identity.ModeNone), nil, "tok"))
+	srv := httptest.NewServer(routes(ctx, mgr, shared.NewRegistry(), "ws", identity.New(identity.ModeNone), nil, "tok", nil))
 	defer srv.Close()
 
 	var oc uint64

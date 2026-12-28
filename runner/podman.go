@@ -499,6 +499,19 @@ func (p *PodmanRunner) Adopt(ctx context.Context, id string, unit Unit) error {
 	return nil
 }
 
+// EnvIP returns an environment's address on the podman bridge.
+func (p *PodmanRunner) EnvIP(ctx context.Context, id string) (string, error) {
+	out, err := p.podman(ctx, "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", containerName(id))
+	if err != nil {
+		return "", err
+	}
+	f := strings.Fields(out)
+	if len(f) != 1 || net.ParseIP(f[0]) == nil {
+		return "", fmt.Errorf("container %s: want one bridge address, got %q", containerName(id), strings.TrimSpace(out))
+	}
+	return f[0], nil
+}
+
 // unitTTYs lists the host serial ttys of a unit's local (non-network) components.
 func unitTTYs(unit Unit) []string {
 	var ttys []string
