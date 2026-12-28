@@ -43,6 +43,12 @@ func TestKnownBoardThatLeavesStaysListedAsMissing(t *testing.T) {
 		t.Fatalf("initial units %v", got)
 	}
 	lastSeen := *now
+	// portRig numbers the ttys in map order: remember where the returning board's
+	// link pointed rather than assuming ttyACM0.
+	target, err := os.Readlink(filepath.Join(byID, byIDName("98:88:E0:11:F9:14")))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, mac := range []string{"98:88:E0:11:F9:14", "58:E6:C5:11:FC:B0"} {
 		if err := os.Remove(filepath.Join(byID, byIDName(mac))); err != nil {
 			t.Fatal(err)
@@ -67,7 +73,7 @@ func TestKnownBoardThatLeavesStaysListedAsMissing(t *testing.T) {
 		t.Fatalf("Missing() moved: %+v", miss)
 	}
 	// It comes back.
-	if err := os.Symlink(filepath.Join(filepath.Dir(byID), "dev", "ttyACM0"), filepath.Join(byID, byIDName("98:88:E0:11:F9:14"))); err != nil {
+	if err := os.Symlink(target, filepath.Join(byID, byIDName("98:88:E0:11:F9:14"))); err != nil {
 		t.Fatal(err)
 	}
 	units, err := m.Scan()

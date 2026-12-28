@@ -552,13 +552,29 @@ func analyzerFactory(mapPath string) catalog.BrokerFactory {
 			TimingMax  int                         `json:"timing_max_ms"`
 			SigrokCLI  string                      `json:"sigrok_cli"`
 			Map        map[string]analyzer.UnitMap `json:"map"`
+			// LogLevel is sigrok-cli's -l for every acquisition (default 4,
+			// debug: an abort report then says why; 0 = sigrok's default).
+			LogLevel *int `json:"sigrok_loglevel"`
+			// ResetOnAbort resets the analyzer's USB device before the second
+			// acquisition after an abort (default true).
+			ResetOnAbort *bool `json:"reset_on_abort"`
 		}
 		if len(config) > 0 {
 			if err := json.Unmarshal(config, &cfg); err != nil {
 				return nil, err
 			}
 		}
+		level := 4
+		if cfg.LogLevel != nil {
+			level = *cfg.LogLevel
+		}
+		reset := analyzer.ResetUSBDevice
+		if cfg.ResetOnAbort != nil && !*cfg.ResetOnAbort {
+			reset = nil
+		}
 		return analyzer.New(analyzer.Config{
+			SigrokLogLevel:   level,
+			ResetUSB:         reset,
 			Name:             name,
 			Driver:           cfg.Driver,
 			SampleRate:       cfg.SampleRate,
