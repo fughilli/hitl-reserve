@@ -59,10 +59,6 @@ type Component struct {
 	// injected into the environment (see PodmanConfig.AddressEnv) so the holder can
 	// dial it. Empty for USB components.
 	Address string
-	// StationMACs are the board's Wi-Fi station addresses when its USB serial does
-	// not give them (a P4 behind a USB bridge chip, a Pi). Used to tell whose board
-	// an address on the host's access point is (package dutnet).
-	StationMACs []string
 }
 
 // Unit is a reservable unit: the atomic thing a client reserves. It bundles one

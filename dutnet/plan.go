@@ -11,8 +11,8 @@
 //
 //  1. its MAC: an Espressif board's USB serial IS its factory Wi-Fi MAC, and the
 //     firmware also uses that MAC with the locally-administered bit set; a board
-//     whose serial is not its MAC (a P4 behind a USB bridge chip, a Pi) lists
-//     station_macs in the seeded-units file;
+//     whose serial is not its MAC (a P4 behind a USB bridge chip) has it listed by
+//     serial (--board-mac);
 //  2. a network unit's address, as an IP or as the DHCP host name in the lease;
 //  3. a claim by the reservation (POST /reservation/{id}/wifi).
 //

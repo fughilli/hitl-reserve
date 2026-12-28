@@ -255,7 +255,7 @@ func (g *Guard) describeLocked(set string, p Pair) (reservation, text string) {
 				verdict = "would be blocked"
 			}
 		}
-		return reservation, fmt.Sprintf("%s %s -> %s: no unit is known to have that address. If it is the reservation's own board (e.g. on a random MAC), claim it: POST /reservation/ID/wifi {\"ip\": %q}; for a board whose USB serial is not its MAC, list station_macs in the seeded-units file",
+		return reservation, fmt.Sprintf("%s %s -> %s: no unit is known to have that address. If it is the reservation's own board (e.g. on a random MAC), claim it: POST /reservation/ID/wifi {\"ip\": %q}; for a board whose USB serial is not its MAC, add --board-mac SERIAL=MAC",
 			verdict, who, p.Dst, p.Dst)
 	}
 	verdict := "REFUSED"

@@ -218,6 +218,8 @@ func main() {
 	dutNet := flag.String("dut-net-filter", dutnet.ModeOff, `keep each reservation's container on its own boards on the --wifi-iface subnet (package dutnet; podman bridge networking only): "enforce" refuses connections to a board another reservation holds or nobody holds; "observe" only logs what enforce would refuse; "off". Any failure of the filter allows the traffic and is logged`)
 	dutNetUnknown := flag.String("dut-net-unknown", dutnet.UnknownAllow, `what --dut-net-filter does with an address on that subnet that no unit or claim is known to own (e.g. firmware on a random MAC): "allow" (logged) or "deny" (dropped and logged)`)
 	nftBin := flag.String("nft", "nft", "nft binary (for --dut-net-filter)")
+	var boardMACs stringList
+	flag.Var(&boardMACs, "board-mac", "Wi-Fi MAC of a board whose USB serial is not its MAC (one behind a USB bridge chip), 'SERIAL=MAC' (repeatable; for --dut-net-filter). Tied to the board's serial, so boards may be swapped between units")
 	var mounts stringList
 	flag.Var(&mounts, "mount", "extra bind mount for every reservation environment, 'host[:container][:opts]' (repeatable). A host path that doesn't exist at start is skipped, so an optional host resource (e.g. a dbus socket) never breaks a rig that lacks it.")
 	flag.Parse()
@@ -494,7 +496,7 @@ func main() {
 		stations = wifi.New(*wifiIface, leases, *iwBin)
 		log.Printf("wifi: station stats enabled (iface=%s leases=%s)", *wifiIface, leases)
 	}
-	guard, err := newDutGuard(dutNetConfig{Mode: *dutNet, Unknown: *dutNetUnknown, NFT: *nftBin, StateDir: *stateDir, HostNet: *netHost}, mgr, run, stations)
+	guard, err := newDutGuard(dutNetConfig{Mode: *dutNet, Unknown: *dutNetUnknown, NFT: *nftBin, StateDir: *stateDir, HostNet: *netHost, BoardMACs: boardMACs}, mgr, run, stations)
 	if err != nil {
 		log.Fatalf("%v", err)
 	}
