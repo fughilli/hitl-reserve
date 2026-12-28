@@ -172,6 +172,7 @@ func main() {
 	privileged := flag.Bool("privileged", false, "run environments privileged (leaks all host /dev; avoid on multi-unit hosts)")
 	netHost := flag.Bool("net-host", false, "run environments with host networking (--network=host) so they can drive host interfaces directly (e.g. a WiFi radio via nl80211); the environment sshd binds the unit port itself (HITL_SSH_PORT). Single-unit hosts only — units would otherwise collide on host ports.")
 	rawUSB := flag.Bool("raw-usb", true, "give environments raw USB access, isolated per unit")
+	ttyGate := flag.Bool("tty-gate", false, "with --follow-tty: a cgroup device program lets each environment open only its boards' current tty numbers, even through an O_PATH fd it kept (runner/ttygate_linux.go)")
 	followTTY := flag.Bool("follow-tty", false, "environments follow their boards' serial ttys across re-enumeration: HITL_TTY is a stable link and the node behind it moves with the board (runner/ttyfollow.go)")
 	brokerURL := flag.String("broker-url", "http://host.containers.internal:8087", "base URL environments use to reach this daemon's shared-resource brokers ($HITL_BROKER_URL)")
 	runnerKind := flag.String("runner", "auto", `execution backend: "podman" (Linux container per reservation), "darwin" (scoped SSH grant into a shared macOS host user — no container), or "auto" (darwin on macOS, else podman)`)
@@ -307,6 +308,7 @@ func main() {
 			NetHost:    *netHost,
 			RawUSB:     *rawUSB,
 			FollowTTY:  *followTTY,
+			TTYGate:    *ttyGate,
 			ExtraEnv:   map[string]string{"HITL_BROKER_URL": *brokerURL},
 			Mounts:     mounts,
 			SystemdRun: *systemdRun,

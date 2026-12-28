@@ -80,6 +80,11 @@ type PodmanConfig struct {
 	// it moves with the board, and a node is never left on a number another board
 	// can take. Not with Privileged (whole host /dev).
 	FollowTTY bool
+	// TTYGate (with FollowTTY) adds a cgroup device program that lets an
+	// environment open only its boards' current tty numbers, also through a
+	// handle it kept on purpose (an O_PATH fd). Off: the device cgroup allows the
+	// tty major, and the follower's node removal and /dev sweep decide.
+	TTYGate bool
 }
 
 // PodmanRunner implements Runner by shelling out to podman.

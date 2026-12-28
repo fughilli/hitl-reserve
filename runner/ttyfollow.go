@@ -197,7 +197,16 @@ type envFS interface {
 	// symlink atomically makes rel a symlink to target, making parent dirs.
 	symlink(rel, target string) error
 	readlink(rel string) (string, error)
+	// charNodes lists every char device node in the tree, not following
+	// symlinks and not crossing into other mounts (pts, shm, bind mounts).
+	charNodes() ([]envNode, error)
 	close()
+}
+
+// envNode is a char device node in an environment's /dev.
+type envNode struct {
+	rel          string
+	major, minor int
 }
 
 // ttyGate is the kernel-side gate on which tty device numbers the environment
@@ -256,6 +265,7 @@ func (f *ttyFollower) forget(major, minor int) *BoardMismatchError {
 		f.forgotten[[2]int{major, minor}] = forgetSeq.Add(1)
 		_ = f.fs.remove(t.Name)
 		f.lost(t)
+		_ = f.sweep()
 	}
 	return nil
 }
@@ -324,7 +334,38 @@ func (f *ttyFollower) lose(host []hostTTY) (*BoardMismatchError, error) {
 		}
 		f.lost(t)
 	}
+	errs = append(errs, f.sweep())
 	return mm, errors.Join(errs...)
+}
+
+// sweep removes every node of a followed major in the environment's /dev that
+// isn't one of its current nodes: a copy the environment made (a hard link
+// needs no capability, and can only live on /dev's own filesystem) keeps
+// working as its number, whichever board has that number next.
+func (f *ttyFollower) sweep() error {
+	majors := map[int]bool{}
+	cur := map[string]int{}
+	for _, t := range f.ttys {
+		majors[t.TTYMajor] = true
+		majors[t.Major] = true
+		if t.Name != "" {
+			cur[t.Name] = makedev(t.Major, t.Minor)
+		}
+	}
+	delete(majors, 0)
+	nodes, err := f.fs.charNodes()
+	var errs []error
+	errs = append(errs, err)
+	for _, n := range nodes {
+		if !majors[n.major] {
+			continue
+		}
+		if d, ok := cur[n.rel]; ok && d == makedev(n.major, n.minor) {
+			continue
+		}
+		errs = append(errs, f.fs.remove(n.rel))
+	}
+	return errors.Join(errs...)
 }
 
 // gain is pass 2: expose each board where it is now: open its number, then make
@@ -728,8 +769,17 @@ var openEnv = func(ctx context.Context, p *PodmanRunner, id string) (envFS, func
 	if err != nil || pid <= 0 {
 		return nil, nil, fmt.Errorf("container %s has no pid (%q)", containerName(id), strings.TrimSpace(out))
 	}
-	return openEnvOfPID(pid)
+	return openEnvOfPID(pid, p.cfg.TTYGate)
 }
+
+// nopGate is the gate without --tty-gate: the device cgroup allows the tty
+// major, and nodes (with the /dev sweep) decide what the environment reaches.
+type nopGate struct{}
+
+func (nopGate) followMajor(int) error { return nil }
+func (nopGate) allow(int, int) error  { return nil }
+func (nopGate) deny(int, int) error   { return nil }
+func (nopGate) close()                {}
 
 // startFollow attaches follower f to running environment id (just started, or
 // adopted from an earlier daemon): it opens the environment's /dev, attaches a

@@ -192,3 +192,18 @@ func TestTTYGateProgram(t *testing.T) {
 		}
 	}
 }
+
+// The walk reports char devices only by what they are, never through a symlink.
+func TestRootFSCharNodesFollowsNoSymlink(t *testing.T) {
+	root := t.TempDir()
+	must(t, os.MkdirAll(filepath.Join(root, "a/b"), 0o755))
+	must(t, os.Symlink("/dev/null", filepath.Join(root, "a/null")))
+	must(t, os.Symlink("/dev", filepath.Join(root, "a/b/hostdev")))
+	fs, err := openRootFS(root)
+	must(t, err)
+	defer fs.close()
+	n, err := fs.charNodes()
+	if err != nil || len(n) != 0 {
+		t.Fatalf("charNodes = %v %v, want none", n, err)
+	}
+}

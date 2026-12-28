@@ -124,7 +124,24 @@ func (f *fakeFS) symlink(rel, target string) error {
 	return os.Symlink(target, f.p(rel))
 }
 func (f *fakeFS) readlink(rel string) (string, error) { return os.Readlink(f.p(rel)) }
-func (f *fakeFS) close()                              {}
+func (f *fakeFS) charNodes() ([]envNode, error) {
+	var out []envNode
+	err := filepath.Walk(f.root, func(p string, fi os.FileInfo, err error) error {
+		if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			return nil
+		}
+		l, _ := os.Readlink(p)
+		for d, slave := range f.fr.nodes {
+			if l == slave {
+				rel, _ := filepath.Rel(f.root, p)
+				out = append(out, envNode{rel: rel, major: int(devMajor(uint64(d))), minor: int(devMinor(uint64(d)))})
+			}
+		}
+		return nil
+	})
+	return out, err
+}
+func (f *fakeFS) close() {}
 
 // fakeGate records which numbers the environment may open.
 type fakeGate struct {
@@ -171,6 +188,14 @@ func (fr *followRig) ttyAt(name, port string, p *ptyDev) string {
 // fake root and gate.
 func (fr *followRig) env(p *PodmanRunner, id string, u Unit) (*ttyFollower, *followPlan, *fakeFS, *fakeGate) {
 	fr.t.Helper()
+	gate := &fakeGate{fr: fr, majors: map[int]bool{}, open: map[int]bool{}}
+	f, fp, fs, _ := fr.envGate(p, id, u, gate)
+	return f, fp, fs, gate
+}
+
+// envGate is env with the given gate (nopGate{}: without --tty-gate).
+func (fr *followRig) envGate(p *PodmanRunner, id string, u Unit, g ttyGate) (*ttyFollower, *followPlan, *fakeFS, ttyGate) {
+	fr.t.Helper()
 	var devs []resolvedDevice
 	var comps []string
 	for _, c := range u.Components {
@@ -198,7 +223,6 @@ func (fr *followRig) env(p *PodmanRunner, id string, u Unit) (*ttyFollower, *fol
 		fr.t.Fatal("unit not followed")
 	}
 	fs := &fakeFS{fr: fr, root: fr.t.TempDir()}
-	gate := &fakeGate{fr: fr, majors: map[int]bool{}, open: map[int]bool{}}
 	// podman's --device made the board's node at its host name.
 	for _, tt := range fp.follower.ttys {
 		must(fr.t, fs.mknod(tt.Name, tt.Major, tt.Minor))
@@ -206,21 +230,23 @@ func (fr *followRig) env(p *PodmanRunner, id string, u Unit) (*ttyFollower, *fol
 	old := openEnv
 	openEnv = func(context.Context, *PodmanRunner, string) (envFS, func(gateState) (ttyGate, error), error) {
 		return fs, func(st gateState) (ttyGate, error) {
-			for _, m := range st.majors {
-				gate.majors[m] = true
-			}
-			for _, n := range st.open {
-				gate.open[makedev(n[0], n[1])] = true
+			if gate, ok := g.(*fakeGate); ok {
+				for _, m := range st.majors {
+					gate.majors[m] = true
+				}
+				for _, n := range st.open {
+					gate.open[makedev(n[0], n[1])] = true
+				}
 			}
 			fr.log = append(fr.log, fmt.Sprintf("attach %v", st.open))
-			return gate, nil
+			return g, nil
 		}, nil
 	}
 	defer func() { openEnv = old }()
 	if err := p.startFollow(context.Background(), id, fp.follower); err != nil {
 		fr.t.Fatalf("startFollow: %v", err)
 	}
-	return fp.follower, fp, fs, gate
+	return fp.follower, fp, fs, g
 }
 
 // write sends s through an environment path; it returns the open/write error.
@@ -743,5 +769,38 @@ func TestFollowClosesEverywhereBeforeOpening(t *testing.T) {
 		if d < 0 || a < 0 || d > a {
 			t.Fatalf("run %d: %v, want x's close of 5 before y's open", i, fr.log)
 		}
+	}
+}
+
+// Without --tty-gate: a copy of the node the environment made in its /dev (a
+// hard link needs no capability) is swept as soon as the number leaves, so
+// nothing in the environment reaches the board that takes it next.
+func TestFollowWithoutGateSweepsCopies(t *testing.T) {
+	fr := newFollowRig(t)
+	six, five := openPty(t), openPty(t)
+	fr.board("6-1", serialA)
+	fr.board("8-1", serialB)
+	p, killed := testPodman(t)
+	_, _, fs, _ := fr.envGate(p, "env", c6Unit("c6-board-a", fr.ttyAt("ttyACM6", "6-1", six), serialA), nopGate{})
+	must(t, os.MkdirAll(fs.p("x/y"), 0o755))
+	must(t, os.Symlink(six.slave, fs.p("x/y/copy"))) // stands for a hard link to number 6
+	fr.ttyAt("ttyACM6", "", nil)
+	p.forgetNumber(six.major, six.minor)
+	if n := devNumbersIn(t, fs.root); len(n) != 0 {
+		t.Fatalf("after the uevent the environment still has %v", n)
+	}
+	fr.ttyAt("ttyACM5", "6-1", five)
+	fr.ttyAt("ttyACM6", "8-1", six)
+	p.syncAllFollowers(context.Background())
+	n := devNumbersIn(t, fs.root)
+	if _, ok := n[makedev(six.major, six.minor)]; ok || len(n) != 1 {
+		t.Fatalf("nodes %v: want only A's ttyACM5", n)
+	}
+	must(t, write(fs, "/dev/hitl/serial-dut", "a\n"))
+	if s := five.got(t, 2*time.Second); !strings.Contains(s, "a") {
+		t.Fatalf("A got %q", s)
+	}
+	if len(*killed) != 0 {
+		t.Fatalf("killed %v", *killed)
 	}
 }

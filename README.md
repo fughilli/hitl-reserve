@@ -534,20 +534,24 @@ The catalog is declarative JSON. The four hardware scenarios in one file:
   catalog path and by-id path point at it, and the node behind it is kept under
   the board's current host kernel name, written by the daemon in the
   environment's `/dev` (held open; paths resolve inside it and never cross a
-  mount; the environment has `--cap-drop mknod`). Which numbers the environment
-  may open at all is decided by a cgroup device program the daemon attaches next
-  to crun's (crun's rule opens the tty major; the gate only the boards' current
-  numbers), so a handle the environment kept (an O_PATH fd, a hard link) can't
-  reopen an old number. A vanished tty's number is closed straight from the
-  kernel's remove uevent, before any other work, then its node is removed; the
+  mount; the environment has `--cap-drop mknod`; the device cgroup allows the
+  tty major, so the nodes decide what it reaches). Any other node of that major
+  in its `/dev` (a hard link it made needs no capability, and can only live on
+  `/dev`'s own filesystem) is swept. With `--tty-gate` as well, a cgroup device
+  program the daemon attaches next to crun's allows only the boards' current
+  numbers, so even an O_PATH fd the environment kept on purpose can't reopen an
+  old number (off by default: it is more machinery, and a change in how systemd
+  or crun attach device programs would stop environments from starting). A
+  vanished tty's node (and, with the gate, its number) goes straight from the
+  kernel's remove uevent, before any other work; the
   kernel frees the number just after that uevent, and another board can only get
   it by finishing enumeration in that same instant. Every environment's closes
   run before any environment's opens, and a number is opened again only for a tty
   whose interface and serial are the board's. A check that finds a number the
   environment had already on another board, or a number that could not be
   closed, still cuts and fails the reservation as above. After a daemon restart
-  each environment gets a fresh gate opening only the numbers that are its boards'
-  now (never a saved one unchecked); an environment started following whose state
+  each environment's nodes (and gate) are rebuilt from the numbers that are its
+  boards' now (never a saved one unchecked); an environment started following whose state
   is missing is not adopted. When a board comes back under a new name the daemon
   logs which processes still held the old node. Not with `--privileged`.
 - **`pin_only`** keeps scarce/fragile units (e.g. the one network device) out of

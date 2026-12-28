@@ -24,7 +24,7 @@ const (
 // openEnvOfPID opens the /dev of the environment whose init is pid (held as an
 // fd, so a recycled pid can't redirect later writes) and returns it with the
 // function that attaches its tty gate.
-func openEnvOfPID(pid int) (envFS, func(gateState) (ttyGate, error), error) {
+func openEnvOfPID(pid int, withGate bool) (envFS, func(gateState) (ttyGate, error), error) {
 	root, err := syscall.Open(filepath.Join(procRoot, strconv.Itoa(pid), "root"), oPath|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, nil, err
@@ -35,6 +35,9 @@ func openEnvOfPID(pid int) (envFS, func(gateState) (ttyGate, error), error) {
 		return nil, nil, fmt.Errorf("open the environment's /dev: %w", err)
 	}
 	fs := &rootFS{root: dev}
+	if !withGate {
+		return fs, func(gateState) (ttyGate, error) { return nopGate{}, nil }, nil
+	}
 	cg, err := envCgroup(pid)
 	if err != nil {
 		fs.close()
@@ -52,11 +55,15 @@ func openEnvOfPID(pid int) (envFS, func(gateState) (ttyGate, error), error) {
 
 // openat2Dir opens rel under dirfd as an O_PATH directory with resolve flags.
 func openat2Dir(dirfd int, rel string, resolve uint64) (int, error) {
+	return openat2(dirfd, rel, oPath|syscall.O_DIRECTORY|syscall.O_CLOEXEC, resolve)
+}
+
+func openat2(dirfd int, rel string, flags, resolve uint64) (int, error) {
 	p, err := syscall.BytePtrFromString(rel)
 	if err != nil {
 		return -1, err
 	}
-	how := openHow{flags: oPath | syscall.O_DIRECTORY | syscall.O_CLOEXEC, resolve: resolve}
+	how := openHow{flags: flags, resolve: resolve}
 	fd, _, e := syscall.Syscall6(sysOpenat2, uintptr(dirfd), uintptr(unsafe.Pointer(p)),
 		uintptr(unsafe.Pointer(&how)), unsafe.Sizeof(how), 0, 0)
 	if e != 0 {
@@ -256,6 +263,69 @@ func (r *rootFS) readlink(rel string) (string, error) {
 }
 
 func (r *rootFS) close() { syscall.Close(r.root) }
+
+const (
+	resolveNoSymlinks = 0x04 // RESOLVE_NO_SYMLINKS
+	resolveBeneath    = 0x08 // RESOLVE_BENEATH
+)
+
+// charNodes walks the tree from readable directory fds: entries are examined
+// with fstatat(AT_SYMLINK_NOFOLLOW), subdirectories opened one component at a
+// time without following symlinks or crossing a mount (EXDEV: pts, shm, mqueue,
+// bind mounts are skipped).
+func (r *rootFS) charNodes() ([]envNode, error) {
+	top, err := openat2(r.root, ".", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, resolveBeneath|resolveNoXdev|resolveNoMagic|resolveNoSymlinks)
+	if err != nil {
+		return nil, err
+	}
+	var out []envNode
+	budget := 20000
+	var walk func(fd int, prefix string, depth int) error
+	walk = func(fd int, prefix string, depth int) error {
+		d := os.NewFile(uintptr(fd), prefix)
+		defer d.Close()
+		names, err := d.Readdirnames(-1)
+		if err != nil {
+			return err
+		}
+		for _, name := range names {
+			if budget--; budget < 0 {
+				return errors.New("too many entries")
+			}
+			var st syscall.Stat_t
+			p, err := syscall.BytePtrFromString(name)
+			if err != nil {
+				continue
+			}
+			if _, _, e := syscall.Syscall6(sysFstatat, uintptr(fd), uintptr(unsafe.Pointer(p)),
+				uintptr(unsafe.Pointer(&st)), atSymlinkNoFollo, 0, 0); e != 0 {
+				continue
+			}
+			rel := filepath.Join(prefix, name)
+			switch st.Mode & syscall.S_IFMT {
+			case syscall.S_IFCHR:
+				out = append(out, envNode{rel: rel, major: int(devMajor(uint64(st.Rdev))), minor: int(devMinor(uint64(st.Rdev)))})
+			case syscall.S_IFDIR:
+				if depth >= 8 {
+					continue
+				}
+				sub, err := openat2(fd, name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, resolveBeneath|resolveNoXdev|resolveNoMagic|resolveNoSymlinks)
+				if err != nil {
+					continue // another mount (EXDEV), or gone
+				}
+				if err := walk(sub, rel, depth+1); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return out, walk(top, "", 0)
+}
+
+// devMajor/devMinor decode a Linux dev_t (glibc's gnu_dev_major/minor).
+func devMajor(dev uint64) uint64 { return ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xfffff000) }
+func devMinor(dev uint64) uint64 { return (dev & 0xff) | ((dev >> 12) & 0xffffff00) }
 
 func symlinkat(target string, dirfd int, name string) error {
 	t, err := syscall.BytePtrFromString(target)
