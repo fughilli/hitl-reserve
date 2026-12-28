@@ -406,13 +406,21 @@ takes an `op`:
   failure. The broker logs it with sigrok's exit code and stderr, what came back,
   the samplerate, requests waiting and the op before it, and the URBs every other
   device on the analyzer's USB bus submitted during it (named by unit, never by USB
-  serial). Then it acquires once more. A recovered abort comes back with the result
+  serial). Every acquisition runs sigrok at `-l 4` (catalog `sigrok_loglevel`,
+  0 = sigrok's default); its stderr is drained, and only its last 4 KB are kept,
+  in an abort report (the end is where libsigrok says why it stopped). Before
+  acquiring again the broker resets the analyzer's own USB device (a port reset of
+  that device, never its hub, which boards hang on too; skipped when the host has
+  more than one FX2, as sigrok's is then unknown; catalog `reset_on_abort: false`
+  turns it off) and waits up to 5 s for it to be back on its port, under any
+  device number. The report says what was done. Then it acquires once more. A recovered abort comes back with the result
   as `"reacquired": {…report…}`. A second abort fails with "acquisition aborted
   twice" and both reports. The `timing` op below does the same when its stream
   ends with no samples. Both ops are counted per rig in
   `hitl_analyzer_acquisitions_total{op,result}` (op capture or timing; result ok,
   aborted, no_trigger (capture only), error) and
-  `hitl_analyzer_reacquired_total{op,result}` (`shared/analyzer/abort.go`).
+  `hitl_analyzer_reacquired_total{op,result}` (result ok, aborted, error, each with
+  `_after_reset` when the analyzer was reset first) (`shared/analyzer/abort.go`).
 - `timing` — a long, **untriggered, streamed** capture of a WS2812 line for
   diagnosing transmit glitches (mid-frame stalls, early latches, runt frames).
   sigrok-cli streams raw samples (`-O binary`) into an in-process run-length

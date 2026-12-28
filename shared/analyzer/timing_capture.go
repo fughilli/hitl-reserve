@@ -187,13 +187,17 @@ func (b *Broker) timing(ctx context.Context, req CaptureRequest, o TimingOptions
 	// The binary output is the raw logic payload, bit i = channel Di, whichever
 	// subset is enabled: N channels (all within D0-D7) cost the same USB bandwidth
 	// as one, and share one sample clock.
-	args := []string{
+	var args []string
+	if b.cfg.SigrokLogLevel > 0 {
+		args = append(args, "-l", strconv.Itoa(b.cfg.SigrokLogLevel))
+	}
+	args = append(args,
 		"--driver", b.cfg.Driver,
-		"--config", "samplerate=" + rateStr,
+		"--config", "samplerate="+rateStr,
 		"--channels", strings.Join(chans, ","),
 		"--samples", strconv.FormatInt(samples, 10),
 		"-O", "binary",
-	}
+	)
 	// One acquisition: fresh analyzers each time, so a retry starts clean.
 	var ans []*TimingAnalyzer
 	acquire := func() (streamStats, int64, *AbortReport, error) {
@@ -246,19 +250,21 @@ func (b *Broker) timing(ctx context.Context, req CaptureRequest, o TimingOptions
 		return nil, err
 	}
 	if first != nil {
+		var reset bool
+		first.Reset, reset = b.resetAnalyzer()
 		b.cfg.Logf("analyzer %s: timing acquisition aborted, acquiring again: %s", b.name, first.JSON())
 		var second *AbortReport
 		st, got, second, err = acquire()
 		if err != nil {
-			b.count(b.treacq, "error")
+			b.count(b.treacq, reacqResult("error", reset))
 			return nil, fmt.Errorf("acquisition aborted (no samples from the analyzer: %s); acquiring again failed: %w", first, err)
 		}
 		if second != nil {
-			b.count(b.treacq, "aborted")
+			b.count(b.treacq, reacqResult("aborted", reset))
 			b.cfg.Logf("analyzer %s: timing acquisition aborted again: %s", b.name, second.JSON())
 			return nil, fmt.Errorf("acquisition aborted twice: the analyzer returned no samples on %s, not a finding about the line. first: %s. second: %s", strings.Join(chans, ","), first, second)
 		}
-		b.count(b.treacq, "ok")
+		b.count(b.treacq, reacqResult("ok", reset))
 		b.cfg.Logf("analyzer %s: second timing acquisition after the abort succeeded", b.name)
 	}
 

@@ -83,6 +83,16 @@ type Config struct {
 	SysfsUSB string
 	// Logf receives the abort log lines (default log.Printf).
 	Logf func(format string, args ...any)
+	// SigrokLogLevel is passed to every acquisition (capture and timing) as -l (0: sigrok's
+	// default). At 4 (debug) libsigrok says why an acquisition ended; the text is
+	// kept only in an abort report.
+	SigrokLogLevel int
+	// ResetUSB resets the analyzer's USB device (bus, devnum) after an abort,
+	// before the second acquisition (nil: no reset). Production: ResetUSBDevice.
+	ResetUSB func(bus, devnum int) error
+	// ResetWait bounds the wait for the analyzer to come back after a reset
+	// (default 5s).
+	ResetWait time.Duration
 }
 
 // Broker owns the single shared analyzer and serializes captures on it.
@@ -137,6 +147,9 @@ func New(cfg Config) *Broker {
 	}
 	if cfg.Logf == nil {
 		cfg.Logf = log.Printf
+	}
+	if cfg.ResetWait <= 0 {
+		cfg.ResetWait = 5 * time.Second
 	}
 	if cfg.MapPath != "" {
 		if persisted, err := loadMapFile(cfg.MapPath); err == nil {
@@ -375,19 +388,21 @@ func (b *Broker) capture(ctx context.Context, req CaptureRequest) (*CaptureResul
 		return nil, err
 	}
 	if first != nil {
+		var reset bool
+		first.Reset, reset = b.resetAnalyzer()
 		b.cfg.Logf("analyzer %s: acquisition aborted, acquiring again: %s", b.name, first.JSON())
 		_ = os.Remove(srPath)
 		second, err := b.acquire(ctx, srPath, req.Unit, m, samples)
 		if err != nil {
-			b.count(b.reacq, "error")
+			b.count(b.reacq, reacqResult("error", reset))
 			return nil, fmt.Errorf("acquisition aborted (no samples from the analyzer: %s); acquiring again failed: %w", first, err)
 		}
 		if second != nil {
-			b.count(b.reacq, "aborted")
+			b.count(b.reacq, reacqResult("aborted", reset))
 			b.cfg.Logf("analyzer %s: acquisition aborted again: %s", b.name, second.JSON())
 			return nil, fmt.Errorf("acquisition aborted twice: the analyzer returned no samples, not a finding about the line. first: %s. second: %s", first, second)
 		}
-		b.count(b.reacq, "ok")
+		b.count(b.reacq, reacqResult("ok", reset))
 		b.cfg.Logf("analyzer %s: second acquisition after the abort succeeded", b.name)
 	}
 	res := &CaptureResult{Unit: req.Unit, Protocol: string(m.Protocol), SampleRate: b.SampleRateHz(), Reacquired: first}
@@ -486,14 +501,18 @@ func (b *Broker) captureToSR(ctx context.Context, srPath string, m UnitMap, samp
 	// the first transition is seen and the whole frame aligns. 2% of the default
 	// (~4ms) is well inside the inter-frame gap, so it adds idle-low, not a
 	// neighbouring frame.
-	args := []string{
+	var args []string
+	if b.cfg.SigrokLogLevel > 0 {
+		args = append(args, "-l", strconv.Itoa(b.cfg.SigrokLogLevel))
+	}
+	args = append(args,
 		"--driver", b.cfg.Driver,
-		"--config", "samplerate=" + b.cfg.SampleRate + ":captureratio=2",
+		"--config", "samplerate="+b.cfg.SampleRate+":captureratio=2",
 		"--channels", strings.Join(m.Channels, ","),
-		"--triggers", m.Channels[0] + "=r",
+		"--triggers", m.Channels[0]+"=r",
 		"--samples", strconv.Itoa(samples),
 		"-o", srPath,
-	}
+	)
 	// Own deadline: the trigger wait (CaptureTimeout) plus the sample window.
 	window := time.Duration(0)
 	if hz := b.SampleRateHz(); hz > 0 {
@@ -507,7 +526,7 @@ func (b *Broker) captureToSR(ctx context.Context, srPath string, m UnitMap, samp
 		if ctx.Err() == nil && errors.Is(cctx.Err(), context.DeadlineExceeded) {
 			return run, fmt.Errorf("%w after %s", errNoTrigger(m), b.cfg.CaptureTimeout+window)
 		}
-		return run, fmt.Errorf("sigrok capture: %w: %s", run.err, oneLine(run.stdout+" "+run.stderr))
+		return run, fmt.Errorf("sigrok capture: %w: %s", run.err, tailLine(run.stdout+" "+run.stderr))
 	}
 	return run, nil
 }
@@ -523,8 +542,11 @@ type sigrokRun struct {
 func runSplit(ctx context.Context, bin string, args ...string) *sigrokRun {
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.WaitDelay = 2 * time.Second
-	var so, se strings.Builder
-	cmd.Stdout, cmd.Stderr = &so, &se
+	// stderr is drained as it comes (a full pipe would stall sigrok mid-capture)
+	// and only its end kept: at -l 4 it is the debug log, wanted only on an abort.
+	var so strings.Builder
+	se := &tailBuf{max: 16 << 10}
+	cmd.Stdout, cmd.Stderr = &so, se
 	t0 := time.Now()
 	err := cmd.Run()
 	r := &sigrokRun{stdout: so.String(), stderr: se.String(), took: time.Since(t0), err: err}
@@ -558,7 +580,7 @@ func (b *Broker) acquire(ctx context.Context, srPath, unit string, m UnitMap, sa
 	after, aerr := busSnapshot(b.cfg.SysfsUSB)
 	rep := &AbortReport{
 		At: time.Now().UTC(), Unit: unit, Channels: append([]string(nil), m.Channels...),
-		ExitCode: run.exit, Stderr: run.stderr, Stdout: oneLine(run.stdout),
+		ExitCode: run.exit, Stderr: keepTail(run.stderr, 4096), Stdout: oneLine(run.stdout),
 		SRBytes: size, SampleBytes: data,
 		SampleRate: b.cfg.SampleRate, SamplesWanted: samples,
 		RunMs: run.took.Milliseconds(), WindowMs: run.window.Milliseconds(),

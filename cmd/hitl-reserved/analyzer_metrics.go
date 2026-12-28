@@ -57,7 +57,7 @@ func writeAnalyzerMetrics(w io.Writer, host, workspace string, reg *shared.Regis
 					acq[r] = 0
 				}
 			}
-			for _, r := range []string{"ok", "aborted"} {
+			for _, r := range []string{"ok", "aborted", "ok_after_reset", "aborted_after_reset"} {
 				if _, seen := reacq[r]; !seen {
 					reacq[r] = 0
 				}
@@ -78,7 +78,7 @@ func writeAnalyzerMetrics(w io.Writer, host, workspace string, reg *shared.Regis
 	}
 	for _, x := range reacqS {
 		mw.Counter("hitl_analyzer_reacquired_total",
-			"Second acquisitions the analyzer broker ran after an aborted one, by op and result.",
+			"Second acquisitions the analyzer broker ran after an aborted one, by op and result (ok, aborted, error; _after_reset when the analyzer was reset before it).",
 			x.v, x.labels...)
 	}
 }

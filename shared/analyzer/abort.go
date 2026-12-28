@@ -49,6 +49,9 @@ type AbortReport struct {
 	Bus       int       `json:"bus,omitempty"`
 	BusPeers  []BusPeer `json:"bus_peers,omitempty"`
 	BusUnseen string    `json:"bus_unseen,omitempty"` // why there is no bus picture
+	// Reset is what the broker did to the analyzer before acquiring again
+	// (resetAnalyzer): reset and back after N ms, or why not.
+	Reset string `json:"reset,omitempty"`
 }
 
 // BusPeer is one other device on the analyzer's USB bus and what it did during the
@@ -104,8 +107,11 @@ func (r *AbortReport) String() string {
 			b.WriteString(";")
 		}
 	}
-	if s := oneLine(r.Stderr); s != "" {
-		b.WriteString("; sigrok stderr: " + s)
+	if s := tailLine(r.Stderr); s != "" {
+		b.WriteString("; sigrok stderr (end): " + s)
+	}
+	if r.Reset != "" {
+		b.WriteString("; then " + r.Reset)
 	}
 	return strings.TrimSuffix(b.String(), ";")
 }
@@ -299,11 +305,39 @@ func oneLine(s string) string {
 	return s
 }
 
+// tailLine is oneLine keeping the END of the output (where a debug log says why
+// an acquisition ended), capped the same way.
+func tailLine(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > 600 {
+		s = "…" + string(r[len(r)-600:])
+	}
+	return s
+}
+
+// keepTail caps kept output to its last n bytes.
+func keepTail(s string, n int) string {
+	if len(s) > n {
+		return "…" + s[len(s)-n:]
+	}
+	return s
+}
+
+// reacqResult is a second acquisition's counter key: "_after_reset" when the
+// analyzer was reset before it, so the reset's effect shows apart.
+func reacqResult(r string, reset bool) string {
+	if reset {
+		return r + "_after_reset"
+	}
+	return r
+}
+
 // CaptureStats counts the broker's triggered captures by outcome since start.
 type CaptureStats struct {
 	// Acquisitions by result: ok, aborted (no samples), no_trigger (timed out), error.
 	Acquisitions map[string]uint64
-	// Second acquisitions after an abort, by result: ok or aborted.
+	// Second acquisitions after an abort, by result: ok, aborted, error, each
+	// with "_after_reset" when the analyzer was reset before it.
 	Reacquired map[string]uint64
 	// The same for the timing op (streamed, untriggered): acquisitions by
 	// result ok, aborted (no samples), error; and its second acquisitions.
