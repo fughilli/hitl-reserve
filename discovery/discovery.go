@@ -202,7 +202,6 @@ type SeededComponent struct {
 	Env          map[string]string `json:"env,omitempty"`
 	Address      string            `json:"address,omitempty"`
 	Capabilities []string          `json:"capabilities,omitempty"`
-	StationMACs  []string          `json:"station_macs,omitempty"` // runner.Component.StationMACs
 }
 
 // SeededUnit is one entry in the seeded-units file. For the common single-component
@@ -221,7 +220,6 @@ type SeededUnit struct {
 	Devices      []string          `json:"devices,omitempty"`
 	Env          map[string]string `json:"env,omitempty"`
 	Capabilities []string          `json:"capabilities,omitempty"`
-	StationMACs  []string          `json:"station_macs,omitempty"` // Wi-Fi MACs of a board whose USB serial is not its MAC
 	Components   []SeededComponent `json:"components,omitempty"`
 }
 
@@ -462,7 +460,7 @@ func (m *Monitor) buildSeeded(s SeededUnit, port int) runner.Unit {
 	if len(comps) == 0 {
 		comps = []SeededComponent{{
 			Name: s.Name, Type: s.Type, Kind: kind,
-			Devices: s.Devices, Env: s.Env, Address: s.Address, StationMACs: s.StationMACs,
+			Devices: s.Devices, Env: s.Env, Address: s.Address,
 		}}
 	}
 	capSet := map[string]bool{}
@@ -483,7 +481,7 @@ func (m *Monitor) buildSeeded(s SeededUnit, port int) runner.Unit {
 		}
 		rc = append(rc, runner.Component{
 			Name: c.Name, Type: c.Type, Kind: ck, Capabilities: caps,
-			Devices: c.Devices, Env: c.Env, Address: c.Address, StationMACs: c.StationMACs,
+			Devices: c.Devices, Env: c.Env, Address: c.Address,
 		})
 	}
 	for _, cap := range s.Capabilities {

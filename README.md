@@ -371,9 +371,11 @@ bridge network) limits each container to its own boards:
 - `off` (default), `observe` (only logs what would be refused), or `enforce`: a
   connection to a board that belongs to another unit, held or idle, or that another
   reservation claimed, is refused at once (ICMP admin-prohibited) rather than timing out.
-- A board is recognised by its MAC: the USB serial of an Espressif board, that MAC with
-  the locally-administered bit, and any `station_macs` listed on a seeded unit (for a
-  board whose USB serial is not its radio's MAC). Its address is followed through the
+- A board is recognised by its MAC: the USB serial of an Espressif board and that MAC with
+  the locally-administered bit. A board whose USB serial is not its MAC (one behind a USB
+  bridge chip) needs `--board-mac SERIAL=MAC`; the MAC then follows the board when boards
+  are swapped between ports. A board with neither is logged and its address is unknown.
+  Its address is followed through the
   AP's leases, so a board may change address. A gang reaches all of its boards.
 - An address nobody is known to own, such as firmware on a random MAC, is governed by
   `--dut-net-unknown allow|deny` (default `allow`; both are logged). The holder makes it

@@ -34,7 +34,7 @@ func board(unit, serial string, addrs ...string) Board {
 func TestOwners(t *testing.T) {
 	boards := []Board{
 		board("c6-a", "98:88:E0:00:00:0A"), board("c3-b", "AC:27:6E:00:00:0B"),
-		board("p4-c", "B0:A6:04:00:00:0C"), // station_macs of a P4's radio chip
+		board("p4-c", "B0:A6:04:00:00:0C"), // the MAC of a P4's radio chip
 		board("pi-1", "", "dut-pi-2.local"), board("pi-2", "", "10.42.0.50:8443"),
 	}
 	got := Owners(boards, []Station{

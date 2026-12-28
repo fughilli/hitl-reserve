@@ -20,7 +20,25 @@ import (
 
 type dutNetConfig struct {
 	Mode, Unknown, NFT, StateDir string
-	HostNet                      bool // --net-host
+	HostNet                      bool     // --net-host
+	BoardMACs                    []string // --board-mac SERIAL=MAC
+}
+
+// parseBoardMACs reads --board-mac entries into USB serial -> station MACs. A bad one
+// is logged and left out: its board's address is then unknown, which the filter also
+// logs. It must not keep a rig from serving.
+func parseBoardMACs(entries []string) map[string][]string {
+	out := map[string][]string{}
+	for _, e := range entries {
+		serial, mac, _ := strings.Cut(e, "=")
+		macs := dutnet.StationMACs(mac)
+		if serial = strings.TrimSpace(serial); serial == "" || macs == nil {
+			log.Printf("dutnet: ERROR: --board-mac %q ignored (want SERIAL=MAC)", e)
+			continue
+		}
+		out[serial] = append(out[serial], macs...)
+	}
+	return out
 }
 
 // newDutGuard builds the container-to-board filter (package dutnet), nil when it is
@@ -63,7 +81,7 @@ func newDutGuard(cfg dutNetConfig, mgr *engine.Manager, run runner.Runner, st *w
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
-	return dutnet.New(st.Iface(), cfg.Mode, cfg.Unknown, dutHost{mgr, ipr, st}, nft), nil
+	return dutnet.New(st.Iface(), cfg.Mode, cfg.Unknown, dutHost{mgr, ipr, st, parseBoardMACs(cfg.BoardMACs)}, nft), nil
 }
 
 type envIPer interface {
@@ -74,7 +92,8 @@ type envIPer interface {
 type dutHost struct {
 	mgr *engine.Manager
 	envIPer
-	st *wifi.Stations
+	st        *wifi.Stations
+	boardMACs map[string][]string // USB serial -> station MACs
 }
 
 func (h dutHost) Envs() []dutnet.Env {
@@ -85,16 +104,18 @@ func (h dutHost) Envs() []dutnet.Env {
 	return out
 }
 
-func (h dutHost) Boards() []dutnet.Board { return dutBoards(h.mgr.AllUnits()) }
+func (h dutHost) Boards() []dutnet.Board { return dutBoards(h.mgr.AllUnits(), h.boardMACs) }
 
-// badMACs remembers which bad station_macs entries were logged (units are re-read
-// twice a second).
-var badMACs sync.Map
+// macless remembers which boards were logged as having no known MAC (units are
+// re-read twice a second).
+var macless sync.Map
 
-// dutBoards identifies each unit's boards: by the MAC the attached board reports as
-// its USB serial, else (mid-reset, unplugged) the one discovery last read there,
-// plus any configured station MACs and network addresses.
-func dutBoards(units []runner.Unit) []dutnet.Board {
+// dutBoards identifies each unit's boards by the USB serial of the board attached
+// right now, else (mid-reset, unplugged) the one discovery last read there: the serial
+// is the MAC itself, or bySerial (--board-mac) gives the MAC. So the MAC follows the
+// board, not the unit or the USB port, and two swapped boards keep their own. Network
+// units add their address.
+func dutBoards(units []runner.Unit, bySerial map[string][]string) []dutnet.Board {
 	var out []dutnet.Board
 	for _, u := range units {
 		b := dutnet.Board{Unit: u.Name}
@@ -103,14 +124,16 @@ func dutBoards(units []runner.Unit) []dutnet.Board {
 			if id, ok := engine.BoardProbe(c); ok && id.Serial != "" {
 				serial = id.Serial
 			}
-			b.MACs = append(b.MACs, dutnet.StationMACs(serial)...)
-			for _, m := range c.StationMACs {
-				macs := dutnet.StationMACs(m)
-				if _, told := badMACs.LoadOrStore(u.Name+" "+m, true); macs == nil && !told {
-					log.Printf("dutnet: ERROR: unit %s: station_macs entry %q is not a MAC", u.Name, m)
-				}
-				b.MACs = append(b.MACs, macs...)
+			macs := bySerial[serial]
+			if macs == nil {
+				macs = dutnet.StationMACs(serial)
 			}
+			if macs == nil && serial != "" && c.Kind != "network" {
+				if _, told := macless.LoadOrStore(u.Name+" "+serial, true); !told {
+					log.Printf("dutnet: unit %s: board %s has no known Wi-Fi MAC, so its address counts as unknown; add --board-mac %s=MAC", u.Name, serial, serial)
+				}
+			}
+			b.MACs = append(b.MACs, macs...)
 			if c.Address != "" {
 				b.Addrs = append(b.Addrs, c.Address)
 			}
