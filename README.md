@@ -584,7 +584,8 @@ The catalog is declarative JSON. The four hardware scenarios in one file:
 - **Reservation history** (`GET /journal?days=8`, 1 to 14 days): the daemon's own
   reserve, active and release lines from the host's journal (`journalctl -o short-iso`
   format), and nothing else from it, so a demand report needs no login on the host. A
-  failed read is an error status, never a short answer; one read runs at a time (429).
+  failed read is an error status, never a short answer; one read runs at a time (429),
+  at the lowest priority. It takes a minute or more on a busy rig and is cut off after 10.
   Hosts without `journalctl` (macOS) answer 503.
 - **Schedule metrics** (`GET /metrics/schedule`, every planner mode): the plan as
   a few Prometheus series for the live schedule view, small enough to scrape every
