@@ -16,6 +16,7 @@ import (
 	"reflect"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fughilli/hitl-reserve/api"
@@ -91,6 +92,10 @@ type Manager struct {
 	// stateDir is where the maintenance marker persists (empty = no persistence, the
 	// marker is kept in memory only — used by tests and marker-less deployments).
 	stateDir string
+
+	// slow is the status from just before a runner Start/Stop that is running now (they
+	// take seconds, under mu); nil otherwise. See Status.
+	slow atomic.Pointer[api.Status]
 
 	mu    sync.Mutex
 	items []*api.Reservation  // admission order; several may be Active (one per unit)
@@ -364,9 +369,13 @@ func newID() string {
 }
 
 // Recover clears any stale environments from a previous run, then starts whatever
-// the restored queue (see persist.go) can run.
+// the restored queue (see persist.go) can run. If ctx ends first, the caller must exit
+// without using the Manager: running environments are left for the next daemon.
 func (m *Manager) Recover(ctx context.Context) error {
 	err := m.adoptOrCleanup(ctx)
+	if ctx.Err() != nil {
+		return err // stopped meanwhile: start nothing, the next daemon recovers
+	}
 	m.mu.Lock()
 	m.resumePartialLocked(ctx)
 	m.reconcileLocked(ctx)
@@ -556,7 +565,9 @@ func (m *Manager) Release(ctx context.Context, id, reason string) error {
 			m.cHoldsLost++
 		}
 		for i := range unitsOf(r) {
-			if err := m.run.Stop(ctx, envID(id, i)); err != nil {
+			var err error
+			m.slowLocked(func() { err = m.run.Stop(ctx, envID(id, i)) })
+			if err != nil {
 				log.Printf("release: stop environment %s: %v", envID(id, i), err)
 			}
 		}
@@ -694,14 +705,36 @@ func (m *Manager) SyncUnits(ctx context.Context, units []runner.Unit) (added, re
 	return added, removed
 }
 
-// Status returns the host overview: every unit with its holder, plus a summary.
 // BoardProbe reads a component's attached board for Status (live sysfs); a
 // package var so tests can stand in boards.
 var BoardProbe = runner.ProbeBoard
 
+// Status returns the host overview: every unit with its holder, plus a summary.
+//
+// It never waits for an environment to start or stop: meanwhile it answers with the
+// state from just before that call.
 func (m *Manager) Status() api.Status {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	for {
+		if s := m.slow.Load(); s != nil {
+			return *s
+		}
+		if m.mu.TryLock() {
+			defer m.mu.Unlock()
+			return m.statusLocked()
+		}
+		time.Sleep(time.Millisecond) // mu is held briefly, or slow is about to be set
+	}
+}
+
+// slowLocked runs a runner call that may take seconds, with Status served meanwhile.
+func (m *Manager) slowLocked(call func()) {
+	s := m.statusLocked()
+	m.slow.Store(&s)
+	defer m.slow.Store(nil)
+	call()
+}
+
+func (m *Manager) statusLocked() api.Status {
 	s := api.Status{
 		Host:          m.host,
 		Workspace:     m.workspace,
@@ -1188,11 +1221,17 @@ func (m *Manager) reconcileLocked(ctx context.Context) {
 		var startErr error
 		failedOn := ""
 		for i, unit := range units {
-			ep, err := m.run.Start(ctx, envID(head.ID, i), head.Owner, m.keys[head.ID], *unit)
+			var ep *api.Endpoint
+			var err error
+			m.slowLocked(func() {
+				ep, err = m.run.Start(ctx, envID(head.ID, i), head.Owner, m.keys[head.ID], *unit)
+			})
 			if err != nil {
 				startErr, failedOn = err, unit.Name
 				for j := 0; j < i; j++ { // all or nothing: tear down the members already up
-					if serr := m.run.Stop(ctx, envID(head.ID, j)); serr != nil {
+					var serr error
+					m.slowLocked(func() { serr = m.run.Stop(ctx, envID(head.ID, j)) })
+					if serr != nil {
 						log.Printf("reconcile: stop %s after a failed gang start: %v", envID(head.ID, j), serr)
 					}
 				}

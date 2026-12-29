@@ -18,6 +18,7 @@ type adoptRunner struct {
 	live      map[string]string // env id -> unit, survives "restarts"
 	adopted   []string
 	cleanedUp []string
+	stopNow   func() // when set, Adopt is cut off by the daemon being stopped
 }
 
 func newAdoptRunner(live map[string]string) *adoptRunner {
@@ -37,7 +38,11 @@ func (a *adoptRunner) Stop(ctx context.Context, id string) error {
 	return a.fakeRunner.Stop(ctx, id)
 }
 
-func (a *adoptRunner) Adopt(_ context.Context, id string, u runner.Unit) error {
+func (a *adoptRunner) Adopt(ctx context.Context, id string, u runner.Unit) error {
+	if a.stopNow != nil {
+		a.stopNow()
+		return ctx.Err()
+	}
 	if a.live[id] != u.Name {
 		return errors.New("gone")
 	}
@@ -140,6 +145,45 @@ func TestRestartDropsDeadActive(t *testing.T) {
 	}
 	if m2.Metrics().AdoptDropped != 1 {
 		t.Fatal("drop counter")
+	}
+}
+
+// A daemon stopped while it takes its environments back (two restarts in quick
+// succession) must not remove them: the next one re-adopts them all.
+func TestStopDuringAdoptLeavesEnvironments(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	live := map[string]string{}
+	units := []runner.Unit{{Name: "u0"}, {Name: "u1"}, {Name: "u2"}}
+	opts := []Option{WithUnits(units), WithMaxConcurrent(2), WithStateDir(dir)}
+	m := New("h", time.Minute, newAdoptRunner(live), opts...)
+	a := m.Reserve(ctx, req("a"))
+	b := m.Reserve(ctx, req("b"))
+	q := m.Reserve(ctx, req("q"))
+
+	cctx, stop := context.WithCancel(ctx)
+	cut := newAdoptRunner(live)
+	cut.stopNow = stop
+	m2 := New("h", time.Minute, cut, opts...)
+	if err := m2.Recover(cctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Recover = %v, want context.Canceled", err)
+	}
+	if len(live) != 2 || len(cut.started) != 0 || len(cut.stopped) != 0 || len(cut.cleanedUp) != 0 {
+		t.Fatalf("an interrupted start must touch nothing: live %v started %v stopped %v cleaned %v",
+			live, cut.started, cut.stopped, cut.cleanedUp)
+	}
+
+	m3 := New("h", time.Minute, newAdoptRunner(live), opts...)
+	if err := m3.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []*api.Reservation{a, b} {
+		if mustGet(t, m3, r.ID).State != api.StateActive {
+			t.Fatalf("%s must be active again", r.Owner)
+		}
+	}
+	if mustGet(t, m3, q.ID).State != api.StateQueued || m3.Metrics().AdoptDropped != 0 {
+		t.Fatal("the waiter must still wait and nothing be dropped")
 	}
 }
 

@@ -53,6 +53,7 @@ go_test(
         "schedule_events_test.go",
         "shape_test.go",
         "shared_component_test.go",
+        "status_slow_test.go",
         "unservable_test.go",
         "wallclock_test.go",
     ],
