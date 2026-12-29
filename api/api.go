@@ -195,6 +195,10 @@ const (
 	// reservation at once (state released, Message "rig-down: ..." naming the
 	// units, their reasons and since when) rather than letting it wait.
 	BlockedSuspended = "suspended"
+	// BlockedHot: the host is too hot to start work (Status.Thermal). The
+	// reservation keeps its place and may move to another host; if the host stays
+	// hot past its limit (Status.Thermal.RigDownAt) it fails as rig-down.
+	BlockedHot = "hot"
 )
 
 // Unit health states (see UnitHealth). Only HealthOK units are granted.
@@ -270,6 +274,8 @@ const (
 	// ThermalWarm: at or above WarnC (a warning; work still starts).
 	ThermalWarm = "warm"
 	// ThermalHot: reached HotC; nothing starts until the host is below ResumeC.
+	// Waiters keep their place (Blocked "hot", free to move to another host); only
+	// a host still hot after its limit fails them as rig-down.
 	ThermalHot = "hot"
 	// ThermalUnreadable: no temperature sensor could be read. Shown, never taken
 	// for cool or hot: work still starts, but nobody should trust the host's
@@ -280,16 +286,19 @@ const (
 // HostThermal is the host's temperature guard: the hottest of its thermal
 // sensors against the warn / hot / resume thresholds.
 type HostThermal struct {
-	State   string    `json:"state"`
-	TempC   float64   `json:"temp_c,omitempty"` // last reading (hottest sensor); 0 while unreadable
-	Sensor  string    `json:"sensor,omitempty"` // which sensor that was
-	WarnC   float64   `json:"warn_c"`
-	HotC    float64   `json:"hot_c"`
-	ResumeC float64   `json:"resume_c"`
-	PeakC   float64   `json:"peak_c,omitempty"` // hottest reading since the daemon started
-	Since   time.Time `json:"since"`            // when State last changed
-	Read    time.Time `json:"read,omitempty"`   // last successful reading
-	Error   string    `json:"error,omitempty"`  // why the last reading failed
+	State   string  `json:"state"`
+	TempC   float64 `json:"temp_c,omitempty"` // last reading (hottest sensor); 0 while unreadable
+	Sensor  string  `json:"sensor,omitempty"` // which sensor that was
+	WarnC   float64 `json:"warn_c"`
+	HotC    float64 `json:"hot_c"`
+	ResumeC float64 `json:"resume_c"`
+	PeakC   float64 `json:"peak_c,omitempty"` // hottest reading since the daemon started
+	// RigDownAt is when a host that stays hot starts failing queued and new
+	// requests as rig-down (set only while hot).
+	RigDownAt *time.Time `json:"rig_down_at,omitempty"`
+	Since     time.Time  `json:"since"`           // when State last changed
+	Read      time.Time  `json:"read,omitempty"`  // last successful reading
+	Error     string     `json:"error,omitempty"` // why the last reading failed
 }
 
 // Endpoint is where the holder connects once active. The reservation flow is
@@ -482,8 +491,9 @@ type Status struct {
 	// only units needing the AP could serve fails as rig-down.
 	AP *UnitHealth `json:"ap,omitempty"`
 	// Thermal is the host's own temperature guard; nil when it is off. State
-	// ThermalHot means the host is too hot to start work: every request fails as
-	// rig-down until it has cooled below ResumeC (running reservations finish).
+	// ThermalHot means the host is too hot to start work: requests wait (Blocked
+	// "hot") until it has cooled below ResumeC, and fail as rig-down only if it stays
+	// hot past RigDownAt. Running reservations finish.
 	Thermal     *HostThermal `json:"thermal,omitempty"`
 	QueueLength int          `json:"queue_length"` // waiters not yet assigned a unit
 	// MaxConcurrent is the host-wide cap on concurrently-active reservations (0 =

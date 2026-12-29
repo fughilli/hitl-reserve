@@ -98,7 +98,7 @@ func writeThermalMetrics(mw *metrics.Writer, t *engine.ThermalMetric, l func(...
 		if t.State == st {
 			v = 1
 		}
-		mw.Gauge("hitl_host_thermal", "One-hot host thermal state (ok; warm = at the warn threshold; hot = no new work starts, requests fail as rig-down; unreadable = temperature unknown).", v, l(metrics.Label{Name: "state", Value: st})...)
+		mw.Gauge("hitl_host_thermal", "One-hot host thermal state (ok; warm = at the warn threshold; hot = no new work starts, requests wait (rig-down after the limit); unreadable = temperature unknown).", v, l(metrics.Label{Name: "state", Value: st})...)
 	}
 	mw.Gauge("hitl_host_temp_warn_celsius", "Thermal guard: warn threshold.", t.WarnC, l()...)
 	mw.Gauge("hitl_host_temp_hot_celsius", "Thermal guard: no new work at or above this.", t.HotC, l()...)
@@ -106,4 +106,5 @@ func writeThermalMetrics(mw *metrics.Writer, t *engine.ThermalMetric, l func(...
 	mw.Counter("hitl_host_thermal_samples_total", "Host temperature samples taken.", float64(t.Samples), l()...)
 	mw.Counter("hitl_host_thermal_read_failures_total", "Host temperature samples that could not be read.", float64(t.Fails), l()...)
 	mw.Counter("hitl_host_thermal_hot_total", "Times the host went hot (stopped starting work).", float64(t.HotN), l()...)
+	mw.Counter("hitl_host_thermal_rigdown_total", "Times a hot spell outlasted the limit, so queued and new requests failed as rig-down.", float64(t.RigDownN), l()...)
 }

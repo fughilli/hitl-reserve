@@ -55,7 +55,7 @@ func TestNextThermalStateHysteresis(t *testing.T) {
 			t.Errorf("%s at %.1f -> %s, want %s", c.cur, c.t, got, c.want)
 		}
 	}
-	for _, bad := range []ThermalConfig{{80, 85, 85}, {90, 85, 75}, {0, 85, 75}} {
+	for _, bad := range []ThermalConfig{{80, 85, 85, time.Minute}, {90, 85, 75, time.Minute}, {0, 85, 75, time.Minute}, {80, 85, 75, 0}} {
 		if bad.Validate() == nil {
 			t.Errorf("%+v validated", bad)
 		}
@@ -65,14 +65,12 @@ func TestNextThermalStateHysteresis(t *testing.T) {
 	}
 }
 
-// Hot: queued and new requests fail at once as rig-down (CI counts that as rig
-// trouble and retries elsewhere), running holds keep running, and work starts
-// again only below the resume threshold.
-func TestThermalHotIsRigDownAndRunningHoldsFinish(t *testing.T) {
+// setupHot: one running hold per unit type, one waiter queued behind the C5.
+func setupHot(t *testing.T) (*Manager, *fakeClock, api.Reservation, api.Reservation, api.Reservation) {
+	t.Helper()
 	clk := newClock()
 	m := New("rig", time.Hour, newFakeRunner(), WithUnits(thermalBench()), WithClock(clk.now), WithThermal(DefaultThermal))
 	ctx := context.Background()
-
 	if th := thermalState(t, m); th.State != api.ThermalUnreadable || th.Error == "" {
 		t.Fatalf("before any reading: %+v, want unreadable with a reason (not cool)", th)
 	}
@@ -81,15 +79,11 @@ func TestThermalHotIsRigDownAndRunningHoldsFinish(t *testing.T) {
 		t.Fatalf("at 60: %+v", th)
 	}
 	running := m.Reserve(ctx, typed("ci", "esp32c6"))
-	if running.State != api.StateActive {
-		t.Fatalf("grant at 60 °C: %+v", running)
-	}
 	busy := m.Reserve(ctx, typed("ci", "esp32c5"))
 	queued := m.Reserve(ctx, typed("ci2", "esp32c5"))
-	if busy.State != api.StateActive || queued.State != api.StateQueued {
-		t.Fatalf("setup: busy %s queued %s", busy.State, queued.State)
+	if running.State != api.StateActive || busy.State != api.StateActive || queued.State != api.StateQueued {
+		t.Fatalf("setup: %s %s %s", running.State, busy.State, queued.State)
 	}
-
 	clk.advance(time.Minute)
 	m.ObserveThermal(ctx, temp(81))
 	if th := thermalState(t, m); th.State != api.ThermalWarm {
@@ -98,40 +92,58 @@ func TestThermalHotIsRigDownAndRunningHoldsFinish(t *testing.T) {
 	if state(t, m, queued.ID) != api.StateQueued {
 		t.Fatal("warm alone ended a queued request")
 	}
-
 	clk.advance(time.Minute)
 	m.ObserveThermal(ctx, temp(86.5))
 	th := thermalState(t, m)
-	if th.State != api.ThermalHot || th.PeakC != 86.5 {
-		t.Fatalf("at 86.5: %+v, want hot", th)
+	if th.State != api.ThermalHot || th.PeakC != 86.5 || th.RigDownAt == nil || !th.RigDownAt.Equal(clk.now().Add(DefaultThermal.RigDownAfter)) {
+		t.Fatalf("at 86.5: %+v, want hot with rig_down_at = now + limit", th)
 	}
-	v, err := m.Get(queued.ID)
+	return m, clk, *running, *busy, *queued
+}
+
+func blocked(t *testing.T, m *Manager, id string) string {
+	t.Helper()
+	v, err := m.Get(id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v.State != api.StateReleased || !strings.HasPrefix(v.Message, ReasonRigDown) || !strings.Contains(v.Message, "too hot") || v.Blocked != api.BlockedSuspended {
-		t.Fatalf("queued request while hot: %+v, want released rig-down naming the heat", v)
+	if v.State != api.StateQueued {
+		t.Fatalf("%s: %s (%s), want still queued", id, v.State, v.Message)
 	}
-	for _, id := range []string{running.ID, busy.ID} {
-		if state(t, m, id) != api.StateActive {
-			t.Fatalf("running reservation %s was cut by heat", id)
-		}
+	return v.Blocked
+}
+
+// A short hot spell (rig 4 touches 81-88 °C for a few minutes under CI load)
+// fails nothing: waiters keep their place marked Blocked "hot", new requests
+// queue the same way, nothing starts while hot (not even on a freed unit), the
+// host promises no start time, running holds keep running, and once it is below
+// the resume threshold the waiters start.
+func TestThermalShortHotSpellFailsNothing(t *testing.T) {
+	m, clk, running, busy, queued := setupHot(t)
+	ctx := context.Background()
+	if b := blocked(t, m, queued.ID); b != api.BlockedHot {
+		t.Fatalf("queued while hot: blocked %q, want %q", b, api.BlockedHot)
 	}
 	fresh := m.Reserve(ctx, typed("ci3", "esp32c6"))
-	if fresh.State != api.StateReleased || !strings.HasPrefix(fresh.Message, ReasonRigDown) {
-		t.Fatalf("new request while hot: %+v, want rig-down at once", fresh)
+	if fresh.State != api.StateQueued || fresh.Blocked != api.BlockedHot {
+		t.Fatalf("new request while hot: %+v, want queued, blocked hot", fresh)
 	}
-	// A unit freed while hot is not granted.
+	for _, tq := range m.QueueSummary().Types {
+		if tq.EtaNewSeconds != nil {
+			t.Fatalf("hot host promises a start time for %s: %v", tq.Type, tq.EtaNewSeconds)
+		}
+	}
 	if err := m.Release(ctx, running.ID, "done"); err != nil {
 		t.Fatal(err)
 	}
-	if r := m.Reserve(ctx, typed("ci4", "esp32c6")); r.State == api.StateActive {
-		t.Fatalf("granted while hot: %+v", r)
+	if state(t, m, fresh.ID) != api.StateQueued {
+		t.Fatal("a unit freed while hot was granted")
 	}
-
-	// Cooling, but not below resume: still hot.
-	clk.advance(time.Minute)
-	m.ObserveThermal(ctx, temp(78))
+	// Cooling, but not below resume, for 9 minutes: still hot, still waiting.
+	for i := 0; i < 9; i++ {
+		clk.advance(time.Minute)
+		m.ObserveThermal(ctx, temp(78))
+	}
 	if th := thermalState(t, m); th.State != api.ThermalHot {
 		t.Fatalf("at 78 after hot: %+v, want still hot", th)
 	}
@@ -140,16 +152,22 @@ func TestThermalHotIsRigDownAndRunningHoldsFinish(t *testing.T) {
 	if th := thermalState(t, m); th.State != api.ThermalHot || th.Error == "" {
 		t.Fatalf("unreadable while hot: %+v, want hot with the error shown", th)
 	}
-
-	clk.advance(time.Minute)
+	blocked(t, m, queued.ID)
+	blocked(t, m, fresh.ID)
+	clk.advance(30 * time.Second) // 9.5 min hot: still inside the limit
 	m.ObserveThermal(ctx, temp(74))
-	if th := thermalState(t, m); th.State != api.ThermalOK {
+	if th := thermalState(t, m); th.State != api.ThermalOK || th.RigDownAt != nil {
 		t.Fatalf("at 74: %+v, want ok", th)
 	}
-	if r := m.Reserve(ctx, typed("ci5", "esp32c6")); r.State != api.StateActive {
-		t.Fatalf("after cooling: %+v, want granted", r)
+	if state(t, m, fresh.ID) != api.StateActive {
+		t.Fatal("waiter did not start after cooling")
 	}
-
+	if state(t, m, busy.ID) != api.StateActive || state(t, m, queued.ID) != api.StateQueued {
+		t.Fatal("running hold cut, or the C5 waiter skipped its turn")
+	}
+	if met := m.Metrics().Thermal; met == nil || met.HotN != 1 || met.RigDownN != 0 || met.Fails != 1 || !met.Readable || met.PeakC != 86.5 {
+		t.Fatalf("metrics: %+v", met)
+	}
 	var hot, warm int
 	for _, e := range m.Health().Events {
 		if e.Component == "host:thermal" {
@@ -164,9 +182,55 @@ func TestThermalHotIsRigDownAndRunningHoldsFinish(t *testing.T) {
 	if hot != 1 || warm != 1 {
 		t.Fatalf("thermal events: hot %d warm %d, want 1 and 1", hot, warm)
 	}
-	met := m.Metrics().Thermal
-	if met == nil || met.HotN != 1 || met.Fails != 1 || !met.Readable || met.PeakC != 86.5 {
-		t.Fatalf("metrics: %+v", met)
+}
+
+// A host still hot after the limit fails its waiters, and new requests, as
+// rig-down (CI retries elsewhere and counts rig trouble); running holds still
+// finish; once cool, requests are granted again.
+func TestThermalLongHotSpellIsRigDownAfterTheLimit(t *testing.T) {
+	m, clk, running, busy, queued := setupHot(t)
+	ctx := context.Background()
+	clk.advance(DefaultThermal.RigDownAfter - time.Second)
+	m.ObserveThermal(ctx, temp(88))
+	if b := blocked(t, m, queued.ID); b != api.BlockedHot {
+		t.Fatalf("one second before the limit: blocked %q", b)
+	}
+	clk.advance(time.Second)
+	m.ObserveThermal(ctx, temp(88))
+	v, err := m.Get(queued.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.State != api.StateReleased || !strings.HasPrefix(v.Message, ReasonRigDown) || !strings.Contains(v.Message, "too hot") || v.Blocked != api.BlockedSuspended {
+		t.Fatalf("waiter after the limit: %+v, want released rig-down naming the heat", v)
+	}
+	fresh := m.Reserve(ctx, typed("ci3", "esp32c6"))
+	if fresh.State != api.StateReleased || !strings.HasPrefix(fresh.Message, ReasonRigDown) {
+		t.Fatalf("new request after the limit: %+v, want rig-down at once", fresh)
+	}
+	for _, id := range []string{running.ID, busy.ID} {
+		if state(t, m, id) != api.StateActive {
+			t.Fatalf("running reservation %s was cut by heat", id)
+		}
+	}
+	// Repeated readings don't count the same spell twice.
+	clk.advance(time.Minute)
+	m.ObserveThermal(ctx, temp(87))
+	if met := m.Metrics().Thermal; met.RigDownN != 1 || met.HotN != 1 {
+		t.Fatalf("metrics: %+v, want one hot spell, one rig-down", met)
+	}
+	clk.advance(time.Minute)
+	m.ObserveThermal(ctx, temp(70))
+	if err := m.Release(ctx, running.ID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	if r := m.Reserve(ctx, typed("ci5", "esp32c6")); r.State != api.StateActive {
+		t.Fatalf("after cooling: %+v, want granted", r)
+	}
+	// A new spell starts its own limit.
+	m.ObserveThermal(ctx, temp(90))
+	if r := m.Reserve(ctx, typed("ci6", "esp32c6")); r.State != api.StateQueued || r.Blocked != api.BlockedHot {
+		t.Fatalf("second spell, just started: %+v, want queued blocked hot", r)
 	}
 }
 

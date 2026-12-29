@@ -211,12 +211,13 @@ func main() {
 	healthResume := flag.Int("health-resume-after", health.DefaultThresholds.ResumeAfter, "consecutive passing probes that bring a suspended unit back")
 	healthFlapWindow := flag.Int("health-flap-window", health.DefaultThresholds.FlapWindow, "a unit is also suspended when it flaps: --health-flap-episodes separate failing streaks within its last this-many probes (<= 64; 0 disables)")
 	healthFlapEpisodes := flag.Int("health-flap-episodes", health.DefaultThresholds.FlapEpisodes, "separate failing streaks within --health-flap-window probes that suspend a flapping unit (0 disables)")
-	thermalMode := flag.String("thermal", map[bool]string{true: "on", false: "off"}[runtime.GOOS == "linux"], `host temperature guard: "on" reads the hottest of --thermal-glob every --thermal-interval; at --thermal-warn it warns, at --thermal-hot no new work starts (queued and new requests fail as rig-down; running reservations finish) until the host is below --thermal-resume. An unreadable sensor is shown as "unreadable" in /status, /health and /metrics, never taken for cool. "off" never reads`)
+	thermalMode := flag.String("thermal", map[bool]string{true: "on", false: "off"}[runtime.GOOS == "linux"], `host temperature guard: "on" reads the hottest of --thermal-glob every --thermal-interval; at --thermal-warn it warns, at --thermal-hot no new work starts (queued and new requests wait, Blocked "hot"; running reservations finish) until the host is below --thermal-resume; still hot after --thermal-rigdown-after, they fail as rig-down. An unreadable sensor is shown as "unreadable" in /status, /health and /metrics, never taken for cool. "off" never reads`)
 	thermalGlob := flag.String("thermal-glob", "/sys/class/thermal/thermal_zone*/temp", "host thermal sensors (millidegrees C, one value per file); the hottest counts")
 	thermalEvery := flag.Duration("thermal-interval", 15*time.Second, "how often the thermal guard reads the sensors")
 	thermalWarn := flag.Float64("thermal-warn", engine.DefaultThermal.WarnC, "thermal guard: warn at or above this many °C")
 	thermalHot := flag.Float64("thermal-hot", engine.DefaultThermal.HotC, "thermal guard: no new work at or above this many °C")
 	thermalResume := flag.Float64("thermal-resume", engine.DefaultThermal.ResumeC, "thermal guard: work starts again below this many °C")
+	thermalRigDown := flag.Duration("thermal-rigdown-after", engine.DefaultThermal.RigDownAfter, "thermal guard: a host still hot after this long fails its queued and new requests as rig-down (a shorter hot spell only makes them wait)")
 	healthAP := flag.String("health-ap", "on", `provisioning-AP health check (needs --health on and --wifi-iface): "on" samples the AP every --health-interval (`+"`iw dev IFACE info`"+` must say type AP; and when --health-ap-min-demand reservations of units with capability --health-ap-capability were granted --health-ap-grace or more ago and no station has joined since, the sample fails). Samples use the --health-suspend-after/--health-resume-after/flap thresholds; a down AP suspends no unit, but a request only units needing it could serve fails as rig-down. "off" never samples`)
 	healthAPCap := flag.String("health-ap-capability", engine.DefaultAPCapability, "units with this capability need the provisioning AP (--health-ap)")
 	healthAPWindow := flag.Duration("health-ap-window", health.DefaultAPWindow, "how far back grants count as demand on the AP, and how long a down AP with no evidence either way stays down before the next grants re-test it (--health-ap)")
@@ -370,7 +371,7 @@ func main() {
 	default:
 		log.Fatalf("unknown --health %q (want on|off)", *healthMode)
 	}
-	thermalCfg := engine.ThermalConfig{WarnC: *thermalWarn, HotC: *thermalHot, ResumeC: *thermalResume}
+	thermalCfg := engine.ThermalConfig{WarnC: *thermalWarn, HotC: *thermalHot, ResumeC: *thermalResume, RigDownAfter: *thermalRigDown}
 	switch *thermalMode {
 	case "on":
 		if err := thermalCfg.Validate(); err != nil {
@@ -419,7 +420,7 @@ func main() {
 				}
 			}
 		}()
-		log.Printf("thermal: on (every %s, %s; warn %.0f °C, hot %.0f °C, resume below %.0f °C)", *thermalEvery, *thermalGlob, thermalCfg.WarnC, thermalCfg.HotC, thermalCfg.ResumeC)
+		log.Printf("thermal: on (every %s, %s; warn %.0f °C, hot %.0f °C, resume below %.0f °C, rig-down after %s hot)", *thermalEvery, *thermalGlob, thermalCfg.WarnC, thermalCfg.HotC, thermalCfg.ResumeC, thermalCfg.RigDownAfter)
 	} else {
 		log.Printf("thermal: off")
 	}

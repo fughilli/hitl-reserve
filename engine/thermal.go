@@ -7,10 +7,13 @@ package engine
 // hottest thermal sensor (ObserveThermal, fed by the daemon every interval) and:
 //
 //   - at WarnC logs a warning and records a health event ("warm"); work still starts;
-//   - at HotC stops starting work ("hot"): every queued and new request fails at
-//     once as rig-down (CI retries it on another rig and counts it as rig trouble,
-//     not as a skipped test); running reservations, and the flashes inside them,
-//     finish normally;
+//   - at HotC stops starting work ("hot"): queued and new requests wait with
+//     Blocked "hot" and keep their place (clients route new work to other hosts and
+//     may move waiters there); running reservations, and the flashes inside them,
+//     finish normally. A short hot spell fails nothing;
+//   - if the host is still hot after RigDownAfter (default 10 min), queued and new
+//     requests fail as rig-down (CI retries them elsewhere and counts it as rig
+//     trouble, not as a skipped test);
 //   - below ResumeC lets work start again (hysteresis, so a rig hovering at the
 //     threshold doesn't flap);
 //   - when no sensor can be read says so ("unreadable"): shown in /status, /health
@@ -33,18 +36,24 @@ import (
 	"github.com/fughilli/hitl-reserve/api"
 )
 
-// ThermalConfig are the guard's thresholds in °C.
+// ThermalConfig are the guard's thresholds in °C, and how long a host may stay
+// hot before its waiters fail as rig-down.
 type ThermalConfig struct {
 	WarnC, HotC, ResumeC float64
+	RigDownAfter         time.Duration
 }
 
-// DefaultThermal: warn at 80, stop new work at 85, resume below 75.
-var DefaultThermal = ThermalConfig{WarnC: 80, HotC: 85, ResumeC: 75}
+// DefaultThermal: warn at 80, stop new work at 85, resume below 75; waiters fail
+// as rig-down after 10 minutes hot.
+var DefaultThermal = ThermalConfig{WarnC: 80, HotC: 85, ResumeC: 75, RigDownAfter: 10 * time.Minute}
 
 // Validate checks ResumeC < HotC and WarnC <= HotC.
 func (c ThermalConfig) Validate() error {
 	if !(c.ResumeC < c.HotC) || c.WarnC > c.HotC || c.WarnC <= 0 {
 		return fmt.Errorf("thermal thresholds need 0 < warn <= hot and resume < hot (warn %.1f, hot %.1f, resume %.1f)", c.WarnC, c.HotC, c.ResumeC)
+	}
+	if c.RigDownAfter <= 0 {
+		return fmt.Errorf("thermal rig-down limit must be positive, got %s", c.RigDownAfter)
 	}
 	return nil
 }
@@ -68,6 +77,8 @@ type thermalGuard struct {
 	samples uint64
 	fails   uint64
 	hotN    uint64 // times it went hot
+	downN   uint64 // times a hot spell outlasted RigDownAfter
+	down    bool   // this hot spell has outlasted RigDownAfter
 }
 
 // WithThermal turns the host thermal guard on with these thresholds.
@@ -79,17 +90,23 @@ func WithThermal(cfg ThermalConfig) Option {
 
 func (m *Manager) thermalOnLocked() bool { return m.thermal != nil }
 
-// thermalBlocksLocked: the host is too hot to start work.
+// thermalBlocksLocked: the host is too hot to start work (waiters wait).
 func (m *Manager) thermalBlocksLocked() bool {
 	return m.thermal != nil && m.thermal.state == api.ThermalHot
+}
+
+// thermalRigDownLocked: the host has been hot for longer than RigDownAfter, so
+// queued and new requests fail as rig-down.
+func (m *Manager) thermalRigDownLocked() bool {
+	return m.thermalBlocksLocked() && !m.now().Before(m.thermal.since.Add(m.thermal.cfg.RigDownAfter))
 }
 
 // describeHotLocked renders why heat makes the host unservable, for a rig-down
 // message.
 func (m *Manager) describeHotLocked() string {
 	g := m.thermal
-	return fmt.Sprintf("host too hot to start work: %.1f °C (%s) reached the %.0f °C limit at %s; work starts again below %.0f °C",
-		g.tempC, g.sensor, g.cfg.HotC, g.since.UTC().Format(time.RFC3339), g.cfg.ResumeC)
+	return fmt.Sprintf("host too hot to start work: %.1f °C (%s), at or above the %.0f °C limit since %s (over %s); work starts again below %.0f °C",
+		g.tempC, g.sensor, g.cfg.HotC, g.since.UTC().Format(time.RFC3339), g.cfg.RigDownAfter, g.cfg.ResumeC)
 }
 
 // nextThermalState applies the thresholds with hysteresis.
@@ -145,8 +162,15 @@ func (m *Manager) ObserveThermal(ctx context.Context, rd ThermalReading) {
 		reason = fmt.Sprintf("%.1f °C (%s); warn %.0f, hot %.0f, resume below %.0f", rd.TempC, rd.Sensor, g.cfg.WarnC, g.cfg.HotC, g.cfg.ResumeC)
 	}
 	if from == to {
+		if to == api.ThermalHot && !g.down && m.thermalRigDownLocked() {
+			g.down = true
+			g.downN++
+			log.Printf("thermal: host still hot after %s (%s): queued and new requests now fail as rig-down", g.cfg.RigDownAfter, reason)
+			m.reconcileLocked(ctx)
+		}
 		return
 	}
+	g.down = false
 	g.state, g.since = to, now
 	if from == "" {
 		from = "none"
@@ -163,7 +187,7 @@ func (m *Manager) ObserveThermal(ctx context.Context, rd ThermalReading) {
 	switch to {
 	case api.ThermalHot:
 		g.hotN++
-		log.Printf("thermal: HOST HOT (%s): no new work starts; queued and new requests fail as rig-down; running reservations finish", reason)
+		log.Printf("thermal: HOST HOT (%s): no new work starts; waiters keep their place (Blocked %q) and fail as rig-down only if it is still hot after %s; running reservations finish", reason, api.BlockedHot, g.cfg.RigDownAfter)
 	case api.ThermalWarm:
 		log.Printf("thermal: WARNING host warm (%s)", reason)
 	case api.ThermalUnreadable:
@@ -199,6 +223,10 @@ func (m *Manager) thermalViewLocked() *api.HostThermal {
 	}
 	v := &api.HostThermal{State: st, TempC: g.tempC, Sensor: g.sensor, WarnC: g.cfg.WarnC, HotC: g.cfg.HotC,
 		ResumeC: g.cfg.ResumeC, PeakC: g.peakC, Since: g.since, Read: g.read, Error: g.errText}
+	if st == api.ThermalHot {
+		at := g.since.Add(g.cfg.RigDownAfter)
+		v.RigDownAt = &at
+	}
 	if st == api.ThermalUnreadable && v.Error == "" {
 		v.Error = "no reading yet"
 	}
@@ -211,6 +239,7 @@ type ThermalMetric struct {
 	TempC, PeakC         float64
 	Readable             bool
 	Samples, Fails, HotN uint64
+	RigDownN             uint64
 	WarnC, HotC, ResumeC float64
 }
 
@@ -224,7 +253,7 @@ func (m *Manager) thermalMetricLocked() *ThermalMetric {
 		st = api.ThermalUnreadable
 	}
 	return &ThermalMetric{State: st, TempC: g.tempC, PeakC: g.peakC, Readable: g.errText == "" && !g.read.IsZero(),
-		Samples: g.samples, Fails: g.fails, HotN: g.hotN, WarnC: g.cfg.WarnC, HotC: g.cfg.HotC, ResumeC: g.cfg.ResumeC}
+		Samples: g.samples, Fails: g.fails, HotN: g.hotN, RigDownN: g.downN, WarnC: g.cfg.WarnC, HotC: g.cfg.HotC, ResumeC: g.cfg.ResumeC}
 }
 
 // ReadThermalZones reads every file matching glob (Linux:
