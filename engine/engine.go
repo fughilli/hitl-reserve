@@ -92,6 +92,8 @@ type Manager struct {
 	// stateDir is where the maintenance marker persists (empty = no persistence, the
 	// marker is kept in memory only — used by tests and marker-less deployments).
 	stateDir string
+	// crashBootIDPath, when set, enables the unclean-boot cordon (WithCrashCordon).
+	crashBootIDPath string
 
 	// slow is the status from just before a runner Start/Stop that is running now (they
 	// take seconds, under mu); nil otherwise. See Status.
@@ -320,6 +322,9 @@ func New(host string, lease time.Duration, run runner.Runner, opts ...Option) *M
 		}
 	}
 	m.syncAvailLocked()
+	if m.checkUncleanBoot() {
+		m.Cordon() // persisted: survives further restarts until released
+	}
 	return m
 }
 

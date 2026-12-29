@@ -4,6 +4,7 @@ go_library(
     name = "engine",
     srcs = [
         "aphealth.go",
+        "crashcordon.go",
         "thermal.go",
         "boardbind.go",
         "capacity.go",
@@ -35,6 +36,7 @@ go_test(
     srcs = [
         "adopt_test.go",
         "aphealth_test.go",
+        "crashcordon_test.go",
         "thermal_test.go",
         "boardbind_test.go",
         "boardid_status_test.go",

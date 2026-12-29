@@ -212,6 +212,7 @@ func main() {
 	healthFlapWindow := flag.Int("health-flap-window", health.DefaultThresholds.FlapWindow, "a unit is also suspended when it flaps: --health-flap-episodes separate failing streaks within its last this-many probes (<= 64; 0 disables)")
 	healthFlapEpisodes := flag.Int("health-flap-episodes", health.DefaultThresholds.FlapEpisodes, "separate failing streaks within --health-flap-window probes that suspend a flapping unit (0 disables)")
 	thermalMode := flag.String("thermal", map[bool]string{true: "on", false: "off"}[runtime.GOOS == "linux"], `host temperature guard: "on" reads the hottest of --thermal-glob every --thermal-interval; at --thermal-warn it warns, at --thermal-hot no new work starts (queued and new requests wait, Blocked "hot"; running reservations finish) until the host is below --thermal-resume; still hot after --thermal-rigdown-after, they fail as rig-down. An unreadable sensor is shown as "unreadable" in /status, /health and /metrics, never taken for cool. "off" never reads`)
+	crashCordon := flag.String("crash-cordon", map[bool]string{true: "on", false: "off"}[runtime.GOOS == "linux"], "on|off: a host that went down while the daemon ran (power cut, thermal poweroff, panic; a different boot id) starts in maintenance until POST /maintenance/release. Needs --state-dir. A planned reboot (daemon stopped by SIGTERM) is not affected")
 	thermalGlob := flag.String("thermal-glob", "/sys/class/thermal/thermal_zone*/temp", "host thermal sensors (millidegrees C, one value per file); the hottest counts")
 	thermalEvery := flag.Duration("thermal-interval", 15*time.Second, "how often the thermal guard reads the sensors")
 	thermalWarn := flag.Float64("thermal-warn", engine.DefaultThermal.WarnC, "thermal guard: warn at or above this many °C")
@@ -381,6 +382,13 @@ func main() {
 	case "off":
 	default:
 		log.Fatalf("--thermal must be on or off, got %q", *thermalMode)
+	}
+	switch *crashCordon {
+	case "on":
+		opts = append(opts, engine.WithCrashCordon(""))
+	case "off":
+	default:
+		log.Fatalf("--crash-cordon must be on or off, got %q", *crashCordon)
 	}
 	var apWatch *health.APWatch
 	switch *healthAP {
@@ -574,6 +582,7 @@ func main() {
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("serve: %v", err)
 	}
+	mgr.StoppedCleanly() // (a signal ended it: the next start is not a host that went down)
 	if autocapDone != nil {
 		select { // let the advisor persist its evidence
 		case <-autocapDone:
