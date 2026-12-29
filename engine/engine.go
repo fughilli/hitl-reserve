@@ -364,9 +364,13 @@ func newID() string {
 }
 
 // Recover clears any stale environments from a previous run, then starts whatever
-// the restored queue (see persist.go) can run.
+// the restored queue (see persist.go) can run. If ctx ends first, the caller must exit
+// without using the Manager: running environments are left for the next daemon.
 func (m *Manager) Recover(ctx context.Context) error {
 	err := m.adoptOrCleanup(ctx)
+	if ctx.Err() != nil {
+		return err // stopped meanwhile: start nothing, the next daemon recovers
+	}
 	m.mu.Lock()
 	m.resumePartialLocked(ctx)
 	m.reconcileLocked(ctx)

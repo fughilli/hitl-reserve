@@ -390,6 +390,10 @@ func main() {
 	if err := mgr.Recover(ctx); err != nil {
 		log.Printf("startup cleanup: %v", err)
 	}
+	if ctx.Err() != nil {
+		log.Printf("stopped during startup; running environments stay for the next start")
+		return
+	}
 	lim := mgr.Limits()
 	log.Printf("limits: live host=%d per-class=%v (source=%s); active units %d, queued %d",
 		lim.MaxConcurrent, lim.PerClass, lim.Source, lim.Usage.ActiveUnits, lim.Usage.Queued)

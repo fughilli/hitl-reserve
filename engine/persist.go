@@ -238,7 +238,8 @@ func (m *Manager) unitSpecsLocked(r *api.Reservation) []runner.Unit {
 // reservations (called once from Recover, before anything new starts). With an
 // Adopter runner it keeps every restored active whose environments all still run,
 // drops the rest, and removes only environments no reservation holds. Otherwise it
-// clears everything (the pre-adoption behaviour).
+// clears everything (the pre-adoption behaviour). If ctx ends meanwhile (the daemon
+// is stopped again right after its start) it returns ctx's error and removes nothing.
 func (m *Manager) adoptOrCleanup(ctx context.Context) error {
 	m.mu.Lock()
 	pending := m.adopting
@@ -277,6 +278,12 @@ func (m *Manager) adoptOrCleanup(ctx context.Context) error {
 				break
 			}
 		}
+		if !alive && ctx.Err() != nil {
+			// Being stopped ourselves is no proof that the environment is gone: leave it,
+			// the reservation and the state file for the next daemon to take over.
+			log.Printf("adopt: interrupted at id=%s (%v); leaving every environment as it is", id, why)
+			return ctx.Err()
+		}
 		m.mu.Lock()
 		r := m.findLocked(id)
 		if r == nil {
@@ -305,6 +312,9 @@ func (m *Manager) adoptOrCleanup(ctx context.Context) error {
 			m.cAdoptDropped++
 		}
 		m.mu.Unlock()
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	m.mu.Lock()
 	m.persistLocked()
