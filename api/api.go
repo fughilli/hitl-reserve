@@ -256,8 +256,40 @@ type HealthReport struct {
 	SuspendedUnits []string              `json:"suspended_units,omitempty"`
 	// AP is the provisioning AP's health (see Status.AP); its state changes are
 	// in Events as component "ap:IFACE".
-	AP     *UnitHealth   `json:"ap,omitempty"`
-	Events []HealthEvent `json:"events,omitempty"`
+	AP *UnitHealth `json:"ap,omitempty"`
+	// Thermal is the host's temperature guard (see Status.Thermal); its state
+	// changes are in Events as component "host:thermal".
+	Thermal *HostThermal  `json:"thermal,omitempty"`
+	Events  []HealthEvent `json:"events,omitempty"`
+}
+
+// Host thermal states (HostThermal.State).
+const (
+	// ThermalOK: below WarnC.
+	ThermalOK = "ok"
+	// ThermalWarm: at or above WarnC (a warning; work still starts).
+	ThermalWarm = "warm"
+	// ThermalHot: reached HotC; nothing starts until the host is below ResumeC.
+	ThermalHot = "hot"
+	// ThermalUnreadable: no temperature sensor could be read. Shown, never taken
+	// for cool or hot: work still starts, but nobody should trust the host's
+	// temperature until it reads again.
+	ThermalUnreadable = "unreadable"
+)
+
+// HostThermal is the host's temperature guard: the hottest of its thermal
+// sensors against the warn / hot / resume thresholds.
+type HostThermal struct {
+	State   string    `json:"state"`
+	TempC   float64   `json:"temp_c,omitempty"` // last reading (hottest sensor); 0 while unreadable
+	Sensor  string    `json:"sensor,omitempty"` // which sensor that was
+	WarnC   float64   `json:"warn_c"`
+	HotC    float64   `json:"hot_c"`
+	ResumeC float64   `json:"resume_c"`
+	PeakC   float64   `json:"peak_c,omitempty"` // hottest reading since the daemon started
+	Since   time.Time `json:"since"`            // when State last changed
+	Read    time.Time `json:"read,omitempty"`   // last successful reading
+	Error   string    `json:"error,omitempty"`  // why the last reading failed
 }
 
 // Endpoint is where the holder connects once active. The reservation flow is
@@ -448,8 +480,12 @@ type Status struct {
 	// interface, Probe "ap"); nil when the host does not check it. State
 	// HealthSuspended means the AP is down: no unit is suspended, but a request
 	// only units needing the AP could serve fails as rig-down.
-	AP          *UnitHealth `json:"ap,omitempty"`
-	QueueLength int         `json:"queue_length"` // waiters not yet assigned a unit
+	AP *UnitHealth `json:"ap,omitempty"`
+	// Thermal is the host's own temperature guard; nil when it is off. State
+	// ThermalHot means the host is too hot to start work: every request fails as
+	// rig-down until it has cooled below ResumeC (running reservations finish).
+	Thermal     *HostThermal `json:"thermal,omitempty"`
+	QueueLength int          `json:"queue_length"` // waiters not yet assigned a unit
 	// MaxConcurrent is the host-wide cap on concurrently-active reservations (0 =
 	// unlimited); MaxConcurrentPerClass the per-unit-class (unit type) caps layered
 	// under it. Informational, so a client can tell "queued behind a cap" from

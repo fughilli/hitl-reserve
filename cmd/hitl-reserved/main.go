@@ -211,6 +211,12 @@ func main() {
 	healthResume := flag.Int("health-resume-after", health.DefaultThresholds.ResumeAfter, "consecutive passing probes that bring a suspended unit back")
 	healthFlapWindow := flag.Int("health-flap-window", health.DefaultThresholds.FlapWindow, "a unit is also suspended when it flaps: --health-flap-episodes separate failing streaks within its last this-many probes (<= 64; 0 disables)")
 	healthFlapEpisodes := flag.Int("health-flap-episodes", health.DefaultThresholds.FlapEpisodes, "separate failing streaks within --health-flap-window probes that suspend a flapping unit (0 disables)")
+	thermalMode := flag.String("thermal", map[bool]string{true: "on", false: "off"}[runtime.GOOS == "linux"], `host temperature guard: "on" reads the hottest of --thermal-glob every --thermal-interval; at --thermal-warn it warns, at --thermal-hot no new work starts (queued and new requests fail as rig-down; running reservations finish) until the host is below --thermal-resume. An unreadable sensor is shown as "unreadable" in /status, /health and /metrics, never taken for cool. "off" never reads`)
+	thermalGlob := flag.String("thermal-glob", "/sys/class/thermal/thermal_zone*/temp", "host thermal sensors (millidegrees C, one value per file); the hottest counts")
+	thermalEvery := flag.Duration("thermal-interval", 15*time.Second, "how often the thermal guard reads the sensors")
+	thermalWarn := flag.Float64("thermal-warn", engine.DefaultThermal.WarnC, "thermal guard: warn at or above this many °C")
+	thermalHot := flag.Float64("thermal-hot", engine.DefaultThermal.HotC, "thermal guard: no new work at or above this many °C")
+	thermalResume := flag.Float64("thermal-resume", engine.DefaultThermal.ResumeC, "thermal guard: work starts again below this many °C")
 	healthAP := flag.String("health-ap", "on", `provisioning-AP health check (needs --health on and --wifi-iface): "on" samples the AP every --health-interval (`+"`iw dev IFACE info`"+` must say type AP; and when --health-ap-min-demand reservations of units with capability --health-ap-capability were granted --health-ap-grace or more ago and no station has joined since, the sample fails). Samples use the --health-suspend-after/--health-resume-after/flap thresholds; a down AP suspends no unit, but a request only units needing it could serve fails as rig-down. "off" never samples`)
 	healthAPCap := flag.String("health-ap-capability", engine.DefaultAPCapability, "units with this capability need the provisioning AP (--health-ap)")
 	healthAPWindow := flag.Duration("health-ap-window", health.DefaultAPWindow, "how far back grants count as demand on the AP, and how long a down AP with no evidence either way stays down before the next grants re-test it (--health-ap)")
@@ -364,6 +370,17 @@ func main() {
 	default:
 		log.Fatalf("unknown --health %q (want on|off)", *healthMode)
 	}
+	thermalCfg := engine.ThermalConfig{WarnC: *thermalWarn, HotC: *thermalHot, ResumeC: *thermalResume}
+	switch *thermalMode {
+	case "on":
+		if err := thermalCfg.Validate(); err != nil {
+			log.Fatalf("--thermal: %v", err)
+		}
+		opts = append(opts, engine.WithThermal(thermalCfg))
+	case "off":
+	default:
+		log.Fatalf("--thermal must be on or off, got %q", *thermalMode)
+	}
 	var apWatch *health.APWatch
 	switch *healthAP {
 	case "on":
@@ -386,6 +403,26 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	if *thermalMode == "on" {
+		// First reading before any work starts, so a rig that comes back hot (after a
+		// thermal power-off) doesn't take work while it is still hot.
+		mgr.ObserveThermal(ctx, engine.ReadThermalZones(*thermalGlob))
+		go func() {
+			t := time.NewTicker(*thermalEvery)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					mgr.ObserveThermal(ctx, engine.ReadThermalZones(*thermalGlob))
+				}
+			}
+		}()
+		log.Printf("thermal: on (every %s, %s; warn %.0f °C, hot %.0f °C, resume below %.0f °C)", *thermalEvery, *thermalGlob, thermalCfg.WarnC, thermalCfg.HotC, thermalCfg.ResumeC)
+	} else {
+		log.Printf("thermal: off")
+	}
 
 	if err := mgr.Recover(ctx); err != nil {
 		log.Printf("startup cleanup: %v", err)

@@ -192,6 +192,7 @@ type Manager struct {
 
 	// The provisioning AP's health (aphealth.go): nil when the check is off.
 	ap         *health.APWatch
+	thermal    *thermalGuard // host temperature guard (thermal.go); nil = off
 	apCap      string
 	cAPSamples uint64
 	cAPFails   uint64
@@ -747,6 +748,7 @@ func (m *Manager) statusLocked() api.Status {
 		Domains:       m.domainsCopy(),
 		ScarceCaps:    m.scarceCapsLocked(),
 		Features:      m.featuresLocked(),
+		Thermal:       m.thermalViewLocked(),
 	}
 	s.QueueByClass = map[string]int{}
 	s.PriorityAgingSeconds = map[string]int{}
@@ -893,6 +895,8 @@ type MetricsSnapshot struct {
 	HealthCounters HealthCounters
 	// AP is the provisioning AP's health (aphealth.go); nil when not checked.
 	AP *APMetric
+	// Thermal is the host temperature guard; nil when off.
+	Thermal *ThermalMetric
 }
 
 // Metrics returns a MetricsSnapshot for /metrics.
@@ -962,6 +966,7 @@ func (m *Manager) Metrics() MetricsSnapshot {
 	}
 	snap.Health, snap.HealthCounters = m.healthMetricsLocked()
 	snap.AP = m.apMetricLocked()
+	snap.Thermal = m.thermalMetricLocked()
 	return snap
 }
 
@@ -1303,6 +1308,10 @@ func (m *Manager) nextAssignmentLocked() ([]*runner.Unit, *api.Reservation) {
 	// Cordoned for maintenance: never promote a queued reservation to active. Waiters
 	// keep their positions and activate once uncordoned; active ones drain naturally.
 	if m.cordoned {
+		return nil, nil
+	}
+	// Too hot (thermal.go): nothing starts until the host has cooled down.
+	if m.thermalBlocksLocked() {
 		return nil, nil
 	}
 	// --planner=on: place by the plan (plan.go); off/shadow: greedy, below.

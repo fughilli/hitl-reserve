@@ -18,6 +18,7 @@ func writeHealthMetrics(mw *metrics.Writer, snap engine.MetricsSnapshot, l func(
 		on = 1
 	}
 	mw.Gauge("hitl_health_enabled", "1 if this host probes its units' health.", on, l()...)
+	writeThermalMetrics(mw, snap.Thermal, l)
 	if !hc.Enabled {
 		return
 	}
@@ -78,4 +79,31 @@ func writeHealthMetrics(mw *metrics.Writer, snap engine.MetricsSnapshot, l func(
 	}
 	mw.Counter("hitl_health_rigdown_failures_total", "Reservations failed as rig-down because only down units (suspended, or needing a down AP) could serve them.", float64(hc.RigDownFailures), l()...)
 	mw.Counter("hitl_board_mismatch_failures_total", "Reservations failed as rig-down because a granted board's tty belonged to another board (a re-enumeration moved the name, or it already had at start).", float64(hc.BoardMismatches), l()...)
+}
+
+// writeThermalMetrics exports the host temperature guard (nothing when it is off).
+func writeThermalMetrics(mw *metrics.Writer, t *engine.ThermalMetric, l func(...metrics.Label) []metrics.Label) {
+	if t == nil {
+		return
+	}
+	readable := 0.0
+	if t.Readable {
+		readable = 1
+		mw.Gauge("hitl_host_temp_celsius", "Hottest host thermal sensor at the last reading.", t.TempC, l()...)
+	}
+	mw.Gauge("hitl_host_temp_readable", "1 if the host's temperature could be read at the last sample; 0 means it is NOT known.", readable, l()...)
+	mw.Gauge("hitl_host_temp_peak_celsius", "Hottest reading since the daemon started.", t.PeakC, l()...)
+	for _, st := range []string{api.ThermalOK, api.ThermalWarm, api.ThermalHot, api.ThermalUnreadable} {
+		v := 0.0
+		if t.State == st {
+			v = 1
+		}
+		mw.Gauge("hitl_host_thermal", "One-hot host thermal state (ok; warm = at the warn threshold; hot = no new work starts, requests fail as rig-down; unreadable = temperature unknown).", v, l(metrics.Label{Name: "state", Value: st})...)
+	}
+	mw.Gauge("hitl_host_temp_warn_celsius", "Thermal guard: warn threshold.", t.WarnC, l()...)
+	mw.Gauge("hitl_host_temp_hot_celsius", "Thermal guard: no new work at or above this.", t.HotC, l()...)
+	mw.Gauge("hitl_host_temp_resume_celsius", "Thermal guard: work starts again below this.", t.ResumeC, l()...)
+	mw.Counter("hitl_host_thermal_samples_total", "Host temperature samples taken.", float64(t.Samples), l()...)
+	mw.Counter("hitl_host_thermal_read_failures_total", "Host temperature samples that could not be read.", float64(t.Fails), l()...)
+	mw.Counter("hitl_host_thermal_hot_total", "Times the host went hot (stopped starting work).", float64(t.HotN), l()...)
 }
