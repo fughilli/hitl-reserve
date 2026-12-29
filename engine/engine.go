@@ -178,7 +178,7 @@ type Manager struct {
 
 	// Unit health (health.go): per-component records, components under a probe or
 	// awaiting their post-release check, the recent state changes, and snapshots of
-	// reservations failed as rig-down (so GET still explains them).
+	// reservations the daemon failed (so GET still explains them).
 	healthOn     bool
 	healthTh     health.Thresholds
 	healthRecs   map[string]health.Record
@@ -457,14 +457,12 @@ func (m *Manager) Reserve(ctx context.Context, req api.ReserveRequest) *api.Rese
 	if v := m.viewLocked(r.ID); v != nil {
 		return v
 	}
-	if v, ok := m.ended[r.ID]; ok { // failed as rig-down: only suspended units serve it
+	if v, ok := m.ended[r.ID]; ok { // no unit that serves it is up, or its start failed
 		cp := *v
 		return &cp
 	}
-	// reconcile dropped it (an immediate start failed). Surface that as a released
-	// snapshot rather than nil, so the caller gets a diagnosable response.
-	return &api.Reservation{ID: r.ID, Owner: r.Owner, State: api.StateReleased, CreatedAt: now,
-		Priority: class, Message: "failed to start environment"}
+	// Ended by another call since: its client asks for it and finds it gone.
+	return &api.Reservation{ID: r.ID, Owner: r.Owner, State: api.StateReleased, CreatedAt: now, Priority: class}
 }
 
 // Get returns a snapshot of one reservation.

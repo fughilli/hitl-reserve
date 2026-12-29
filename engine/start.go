@@ -164,10 +164,9 @@ func (m *Manager) finishStartLocked(ctx context.Context, id string, eps []*api.E
 		log.Printf("reconcile: start environment for %s on %s failed: %v", id, failedOn, startErr)
 		m.cStartFailures++
 		m.addBusyLocked(failedOn, r.Priority, OutcomeStartFailed, now.Sub(op.at))
-		ungrant(r)
-		r.State = api.StateQueued // it never became active
-		r.Message = "failed to start environment: " + startErr.Error()
-		m.recordStartMismatchLocked(r, startErr)
+		if op.abandoned == "" { // else its client left, and expects it gone
+			m.recordStartFailureLocked(r, failedOn, startErr)
+		}
 		delete(m.starting, id)
 		m.removeLocked(id)
 		return

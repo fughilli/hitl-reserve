@@ -74,19 +74,18 @@ func (m *Manager) failBoardMismatch(ctx context.Context, id string, mm *runner.B
 	m.cBoardMismatch++
 }
 
-// recordStartMismatchLocked records a reservation whose start was refused
-// because a granted board's tty already belonged to another board, as rig-down.
-func (m *Manager) recordStartMismatchLocked(head *api.Reservation, err error) bool {
+// recordStartFailureLocked keeps r, whose start on unit failed, as an ended
+// reservation with the reason, so that its client does not just find it gone. A board's
+// tty that already belonged to another board counts as rig-down.
+func (m *Manager) recordStartFailureLocked(r *api.Reservation, unit string, err error) {
+	cp := *r
+	ungrant(&cp)
+	cp.State, cp.Position, cp.EtaSeconds = api.StateReleased, 0, nil
+	cp.Message = "failed to start environment on " + m.host + " unit " + unit + ": " + runner.PublicReason(err)
 	var mm *runner.BoardMismatchError
-	if !errors.As(err, &mm) {
-		return false
+	if errors.As(err, &mm) {
+		cp.Message = ReasonRigDown + mm.Error()
+		m.cBoardMismatch++
 	}
-	cp := *head
-	cp.State = api.StateReleased
-	cp.Message = ReasonRigDown + mm.Error()
-	cp.Position = 0
-	cp.EtaSeconds = nil
 	m.recordEndedLocked(&cp)
-	m.cBoardMismatch++
-	return true
 }

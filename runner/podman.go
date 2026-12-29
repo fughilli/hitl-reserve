@@ -286,7 +286,7 @@ func (p *PodmanRunner) Start(ctx context.Context, id, owner, sshKey string, unit
 	args = append(args, p.cfg.Image)
 
 	if out, err := p.podmanRun(lctx, id, args); err != nil {
-		return nil, fmt.Errorf("start: %w (%s)", err, out)
+		return nil, &StartError{containerReason(err, out, args), fmt.Errorf("start: %w (%s)", err, out)}
 	}
 	p.bind(id, boundEnv{Unit: unit.Name, Boards: boards})
 	if fp != nil {
@@ -297,7 +297,7 @@ func (p *PodmanRunner) Start(ctx context.Context, id, owner, sshKey string, unit
 			p.stopUSBSync(id)
 			_, _ = p.podman(lctx, "rm", "-f", name)
 			_ = os.RemoveAll(filepath.Join(p.cfg.StateDir, id))
-			return nil, fmt.Errorf("start: serial tty follow: %w", err)
+			return nil, &StartError{"serial tty follow", fmt.Errorf("start: serial tty follow: %w", err)}
 		}
 	}
 	// The catalog's tty names (and the host by-id symlinks) as symlinks to the host

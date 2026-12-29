@@ -169,7 +169,8 @@ func TestClientGoneDuringStartLeavesNothingBooked(t *testing.T) {
 	}
 }
 
-// A failed start frees the unit for the next waiter.
+// A failed start frees the unit for the next waiter, and its booking stays readable as
+// ended, with a reason that has nothing of the runner's own error in it.
 func TestFailedBackgroundStartPromotesNext(t *testing.T) {
 	ctx := context.Background()
 	f := newFakeRunner()
@@ -177,8 +178,13 @@ func TestFailedBackgroundStartPromotesNext(t *testing.T) {
 	m := asyncManager(f, 1)
 	a := m.Reserve(ctx, req("a"))
 	settled(m)
-	if _, err := m.Get(a.ID); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("a failed start drops the booking: %v", err)
+	v := mustGet(t, m, a.ID)
+	if v.State != api.StateReleased || v.Unit != "" || v.Endpoint != nil ||
+		v.Message != "failed to start environment on h unit u0: see the daemon's log" {
+		t.Fatalf("after a failed start: %+v", v)
+	}
+	if err := m.Release(ctx, a.ID, "test"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("nothing is left to release: %v", err)
 	}
 	f.mu.Lock()
 	f.failUnit = ""
