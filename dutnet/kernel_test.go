@@ -109,6 +109,14 @@ func (r *rig) refused(ns, addr string) {
 	}
 }
 
+// held wants the silence of a drop.
+func (r *rig) held(ns, addr string) {
+	r.t.Helper()
+	if e := r.dial(ns, addr); !strings.Contains(e, "timeout") {
+		r.t.Errorf("%s -> %s: want it held back, got %q", ns, addr, e)
+	}
+}
+
 // session is an open connection from a container to a board.
 type session struct {
 	in  io.Writer
@@ -273,7 +281,8 @@ func TestKernelIsolation(t *testing.T) {
 	r.reaches("c3", "10.42.0.13")
 	r.refused("c3", "10.42.0.11")
 	r.reaches("c3", "192.168.68.50") // a board on another network is not ours to filter
-	r.reaches("c4", "10.42.0.11")    // a container the daemon does not know is not bound
+	r.held("c4", "10.42.0.11")       // a container the daemon does not know (yet)
+	r.reaches("c4", "192.168.68.50")
 	if !victim.alive() {
 		t.Error("putting the rules in place cut a session with an own board")
 	}
@@ -361,12 +370,59 @@ func TestKernelDaemonRestartAndDeath(t *testing.T) {
 	r.reaches("c1", "10.42.0.12")
 }
 
+// The daemon restarts while it hands out a reservation: the container runs, but the old
+// daemon never got to add it to the rules.
+func TestKernelRestartWhileHandingOut(t *testing.T) {
+	old := Expiry
+	Expiry = 40 * time.Second
+	defer func() { Expiry = old }()
+	r := newRig(t)
+	logs := captureLog(t)
+	h := rigHost()
+	_, stop := r.start(h, ModeEnforce, UnknownAllow)
+	running := r.open("c1", "10.42.0.11")
+	stop()
+	h.set(func() { h.envs = append(h.envs, Env{ID: "X", Reservation: "X", Owner: "new", Unit: "u4"}) })
+	r.held("c4", "10.42.0.11") // another reservation's board, while no daemon runs
+	r.reaches("c3", "10.42.0.13")
+
+	// A connection to its own board begun meanwhile gets through once the daemon is back.
+	early := make(chan string)
+	go func() { early <- r.dial("c4", "10.42.0.14") }()
+	time.Sleep(500 * time.Millisecond)
+	g, stop := r.start(h, ModeEnforce, UnknownAllow)
+	if e := <-early; e != "" {
+		t.Errorf("own board, dialled during the restart: %s", e)
+	}
+	r.refused("c4", "10.42.0.11")
+	if !running.alive() {
+		t.Error("the restart cut a running session")
+	}
+	g.Report(context.Background())
+	if want := "held back reservation X (new, unit u4) -> 10.42.0.11"; !strings.Contains(logs.String(), want) {
+		t.Errorf("log lacks %q:\n%s", want, logs)
+	}
+
+	// The daemon stays away: a container started after that is not held back for good.
+	stop()
+	h.set(func() { h.envs = h.envs[:3] })
+	_, stop = r.start(h, ModeEnforce, UnknownAllow)
+	r.held("c4", "10.42.0.14")
+	stop()
+	r.until("the hold lets go", func() bool { return r.dial("c4", "10.42.0.14") == "" })
+	r.reaches("c1", "10.42.0.11")
+}
+
 func TestKernelObserveRefusesNothing(t *testing.T) {
 	r := newRig(t)
 	logs := captureLog(t)
 	g, _ := r.start(rigHost(), ModeObserve, UnknownDeny)
 	r.reaches("c3", "10.42.0.11")
+	r.reaches("c4", "10.42.0.11")
 	g.Report(context.Background())
+	if !strings.Contains(logs.String(), "would hold back a container no reservation is known for (10.88.0.14) -> 10.42.0.11") {
+		t.Errorf("log:\n%s", logs)
+	}
 	if !strings.Contains(logs.String(), "would refuse reservation S (gate, unit u3) -> 10.42.0.11") {
 		t.Errorf("log:\n%s", logs)
 	}

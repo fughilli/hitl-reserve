@@ -241,7 +241,7 @@ func TestGuardNamesAContainerItCannotBind(t *testing.T) {
 	h.ipErr = errors.New("podman inspect: boom")
 	g := New("ap0", ModeEnforce, UnknownAllow, h, func(context.Context, string, ...string) (string, error) { return "", nil })
 	g.ReadHost(context.Background())
-	if !strings.Contains(logs.String(), "reservation r1 (gate, unit c6-a): it is NOT isolated") {
+	if !strings.Contains(logs.String(), "reservation r1 (gate, unit c6-a): the boards are held back from it for 30s, then it is NOT isolated") {
 		t.Fatalf("log:\n%s", logs)
 	}
 	h.set(func() { h.ipErr = nil })
@@ -249,6 +249,42 @@ func TestGuardNamesAContainerItCannotBind(t *testing.T) {
 	if len(g.envs) != 2 {
 		t.Fatalf("not retried: %v", g.envs)
 	}
+}
+
+func TestHoldEndsWhenAnAddressStaysUnreadable(t *testing.T) {
+	captureLog(t)
+	h := twoBoards()
+	var last string
+	now := time.Unix(1e9, 0)
+	g := New("ap0", ModeEnforce, UnknownAllow, h, func(_ context.Context, in string, _ ...string) (string, error) {
+		if in != "" {
+			last = in
+		}
+		return `{"nftables":[]}`, nil
+	})
+	g.now = func() time.Time { return now }
+	ctx := context.Background()
+	step := func(want bool, when string) {
+		t.Helper()
+		g.ReadHost(ctx)
+		g.Sync(ctx)
+		if got := strings.Contains(last, `bridges { "podman0" timeout 115s }`); got != want {
+			t.Fatalf("%s: holding back = %v, want %v:\n%s", when, got, want, last)
+		}
+	}
+	step(true, "all addresses known")
+	h.set(func() {
+		h.ipErr = errors.New("boom")
+		h.envs = append(h.envs, Env{ID: "r3", Reservation: "r3", Owner: "x", Unit: "c6-a"})
+	})
+	step(true, "one just started")
+	now = now.Add(addrGrace)
+	step(false, "one unreadable for the whole grace")
+	h.set(func() { h.ipErr = nil; h.ips["r3"] = "10.88.0.4" })
+	step(true, "readable again")
+
+	g.Bridge = ""
+	step(false, "switched off")
 }
 
 func TestReportWordsARefusal(t *testing.T) {
