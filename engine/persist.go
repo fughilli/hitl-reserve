@@ -66,13 +66,19 @@ func (m *Manager) persistLocked() {
 	}
 	q := persistedQueue{Version: 1}
 	for _, r := range m.items {
+		if m.visibleLocked(r.ID) == nil {
+			continue // released: the next daemon removes what is left of it
+		}
 		it := persistedItem{Reservation: *r, Key: m.keys[r.ID], Within: m.within[r.ID],
 			EstimateKey: m.estKey[r.ID], Expected: m.expected[r.ID]}
 		it.Reservation.Scratchpad = append([]api.Note(nil), r.Scratchpad...)
 		for _, mb := range m.members[r.ID] {
 			it.Members = append(it.Members, persistedMember{Want: mb.want, Type: mb.typ, Caps: mb.caps})
 		}
-		if r.State == api.StateActive {
+		if m.starting[r.ID] != nil { // not up yet: a daemon killed now leaves a waiter
+			it.Reservation.State = api.StateQueued
+			ungrant(&it.Reservation)
+		} else if r.State == api.StateActive {
 			it.UnitSpecs = m.unitSpecsLocked(r)
 		}
 		q.Items = append(q.Items, it)

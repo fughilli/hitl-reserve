@@ -29,7 +29,7 @@ func (m *Manager) CheckBoards(ctx context.Context) {
 	m.mu.Lock()
 	var envs []env
 	for _, r := range m.items {
-		if r.State != api.StateActive {
+		if !m.runningLocked(r) {
 			continue
 		}
 		for i := range unitsOf(r) {

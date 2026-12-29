@@ -54,6 +54,7 @@ go_test(
         "journal_routes_test.go",
         "maintenance_test.go",
         "queue_test.go",
+        "reserve_gone_test.go",
         "schedule_metrics_test.go",
         "schedule_routes_test.go",
         "shape_routes_test.go",

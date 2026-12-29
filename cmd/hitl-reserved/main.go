@@ -376,6 +376,7 @@ func main() {
 	default:
 		log.Fatalf("unknown --health-ap %q (want on|off)", *healthAP)
 	}
+	opts = append(opts, engine.WithAsyncStart())
 	mgr := engine.New(host, lease, run, opts...)
 	if st := mgr.Status(); len(st.Domains) > 0 || len(st.ScarceCaps) > 0 {
 		for _, u := range st.Units {
@@ -536,6 +537,7 @@ func main() {
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("serve: %v", err)
 	}
+	mgr.Close() // a container on its way up is on record before we go
 	if autocapDone != nil {
 		select { // let the advisor persist its evidence
 		case <-autocapDone:
@@ -726,7 +728,15 @@ func routes(ctx context.Context, mgr *engine.Manager, reg *shared.Registry, work
 		// transport when possible, else trust the asserted owner_email. Sets
 		// OwnerEmail/Actor/IdentitySource on req before it reaches the engine.
 		idResolver.Resolve(r.RemoteAddr, &req)
-		writeJSON(w, http.StatusAccepted, mgr.Reserve(ctx, req))
+		res := mgr.Reserve(ctx, req)
+		if r.Context().Err() != nil {
+			// The client hung up before it could learn the id: nobody would ever use or
+			// release this booking.
+			log.Printf("reserve: id=%s owner=%q: the client is gone, releasing", res.ID, res.Owner)
+			_ = mgr.Release(ctx, res.ID, "client gone before the reply")
+			return
+		}
+		writeJSON(w, http.StatusAccepted, res)
 	})
 
 	// Planner exports (plan.go). Served in every mode except off; a 404 tells a

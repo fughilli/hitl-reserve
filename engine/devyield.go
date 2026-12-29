@@ -119,7 +119,7 @@ func (m *Manager) devYieldVictimsLocked() []string {
 	now := m.now()
 	over := map[string]*api.Reservation{} // unit name -> over-limit dev holder
 	for _, r := range m.items {
-		if r.State == api.StateActive && r.Priority == api.PriorityDev &&
+		if m.runningLocked(r) && r.Priority == api.PriorityDev &&
 			r.StartedAt != nil && now.Sub(*r.StartedAt) >= m.devHoldLimit {
 			for _, u := range unitsOf(r) {
 				over[u] = r
