@@ -537,6 +537,10 @@ type Maintenance struct {
 	Active   int  `json:"active"`   // reservations still active (draining)
 	Queued   int  `json:"queued"`   // reservations waiting (held, not activating while cordoned)
 	Drained  bool `json:"drained"`  // cordoned && active == 0
+	// Set when the daemon opened this window itself because the host went down while it ran
+	// (--crash-cordon): when, and what its self-release waits for (or why it won't).
+	HostWentDown string `json:"host_went_down,omitempty"`
+	AutoRelease  string `json:"auto_release,omitempty"`
 }
 
 // ClassQueue is one scheduling class's slice of a QueueSummary.

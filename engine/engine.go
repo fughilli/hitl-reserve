@@ -94,6 +94,7 @@ type Manager struct {
 	stateDir string
 	// crashBootIDPath, when set, enables the unclean-boot cordon (WithCrashCordon).
 	crashBootIDPath string
+	crash           *crashState // a maintenance window opened after the host went down
 
 	// slow is the status from just before a runner Start/Stop that is running now (they
 	// take seconds, under mu); nil otherwise. See Status.
@@ -323,7 +324,10 @@ func New(host string, lease time.Duration, run runner.Runner, opts ...Option) *M
 	}
 	m.syncAvailLocked()
 	if m.checkUncleanBoot() {
-		m.Cordon() // persisted: survives further restarts until released
+		m.openCrashCordonLocked() // (before the cordon: a cordon already on means manual only)
+		m.Cordon()                // persisted: survives further restarts until released
+	} else {
+		m.loadCrashLocked()
 	}
 	return m
 }
@@ -1013,6 +1017,16 @@ func (m *Manager) Cordon() api.Maintenance {
 func (m *Manager) Uncordon(ctx context.Context) api.Maintenance {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.crash != nil { // released by hand
+		log.Printf("maintenance: crash cordon (host went down %s) released by hand", m.crash.At.UTC().Format(time.RFC3339))
+		m.crash = nil
+		m.saveCrashLocked()
+	}
+	m.uncordonLocked(ctx)
+	return m.maintenanceLocked()
+}
+
+func (m *Manager) uncordonLocked(ctx context.Context) {
 	if m.cordoned {
 		m.cordoned = false
 		if p := m.markerPath(); p != "" {
@@ -1032,7 +1046,6 @@ func (m *Manager) Uncordon(ctx context.Context) api.Maintenance {
 		}
 		m.reconcileLocked(ctx)
 	}
-	return m.maintenanceLocked()
 }
 
 // Maintenance returns the current cordon/drain snapshot.
@@ -1075,12 +1088,20 @@ func (m *Manager) maintenanceLocked() api.Maintenance {
 			queued++
 		}
 	}
-	return api.Maintenance{
+	mt := api.Maintenance{
 		Cordoned: m.cordoned,
 		Active:   active,
 		Queued:   queued,
 		Drained:  m.cordoned && active == 0,
 	}
+	if m.crash != nil && m.cordoned {
+		mt.HostWentDown = m.crash.At.UTC().Format(time.RFC3339)
+		mt.AutoRelease = m.crash.status
+		if mt.AutoRelease == "" && m.crash.ManualOnly {
+			mt.AutoRelease = "released only by hand: " + m.crash.Why
+		}
+	}
+	return mt
 }
 
 // --- locked helpers -------------------------------------------------------

@@ -1,10 +1,17 @@
 package engine
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"time"
+
+	"github.com/fughilli/hitl-reserve/api"
 )
 
 // runningMarker is written under the state dir while the daemon runs (holding the host's
@@ -17,10 +24,14 @@ const runningMarker = "running"
 const DefaultBootIDPath = "/proc/sys/kernel/random/boot_id"
 
 // WithCrashCordon makes a host that went down without a clean stop come back in
-// maintenance (cordoned, persisted like a manual cordon): nothing new starts on it until an
-// operator has looked at why it went down and lifts it (POST /maintenance/release). A
-// planned reboot stops the daemon first (SIGTERM), so it comes back as it was. Needs a state
-// dir; bootIDPath is where the boot id is read ("" = DefaultBootIDPath).
+// maintenance (cordoned, persisted like a manual cordon): nothing new starts on it. It
+// releases itself (crashAutoReleaseLocked) once it has stayed below the thermal resume
+// temperature for CrashReleaseCoolFor with every DUT passing its health self-check since it
+// came back; an unreadable temperature or a failed check keeps it in maintenance, and says so.
+// A second such crash within CrashManualWindow, or a host that was already in maintenance
+// when it went down, is released only by hand (POST /maintenance/release). A planned reboot
+// stops the daemon first (SIGTERM), so it comes back as it was. Needs a state dir;
+// bootIDPath is where the boot id is read ("" = DefaultBootIDPath).
 func WithCrashCordon(bootIDPath string) Option {
 	return func(m *Manager) {
 		if bootIDPath == "" {
@@ -76,5 +87,237 @@ func (m *Manager) StoppedCleanly() {
 		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 			log.Printf("maintenance: remove %s: %v", p, err)
 		}
+	}
+}
+
+// CrashReleaseCoolFor is how long a host that came back from going down must stay below the
+// thermal resume temperature (with its DUTs passing their self-check) before it releases its
+// own maintenance; CrashManualWindow: a second crash within it needs a manual release.
+const (
+	CrashReleaseCoolFor = 30 * time.Minute
+	CrashManualWindow   = 24 * time.Hour
+)
+
+const (
+	crashFile    = "crash-cordon.json" // the current crash cordon (survives daemon restarts)
+	crashHistory = "crashes"           // when the host went down, one RFC3339 time per line
+)
+
+// crashState is a maintenance window the daemon opened itself after the host went down.
+type crashState struct {
+	At         time.Time `json:"at"`
+	ManualOnly bool      `json:"manual_only,omitempty"`
+	Why        string    `json:"why,omitempty"` // why manual only
+	// Components already suspended before the crash: their own health state decides them,
+	// they don't hold the host.
+	PreSuspended []string `json:"pre_suspended,omitempty"`
+	status       string   // what the release waits for (api.Maintenance.AutoRelease)
+	kind         string   // waiting | stays | manual: logged on change
+}
+
+// openCrashCordonLocked runs from New when the host went down while the daemon ran.
+func (m *Manager) openCrashCordonLocked() {
+	now := m.now()
+	cs := &crashState{At: now}
+	if m.cordoned {
+		cs.ManualOnly, cs.Why = true, "the host was already in maintenance when it went down"
+	}
+	var prev []time.Time
+	if raw, err := os.ReadFile(filepath.Join(m.stateDir, crashHistory)); err == nil {
+		for _, l := range strings.Split(string(raw), "\n") {
+			if t, err := time.Parse(time.RFC3339, strings.TrimSpace(l)); err == nil {
+				prev = append(prev, t)
+			}
+		}
+	}
+	for _, t := range prev {
+		if now.Sub(t) < CrashManualWindow && !cs.ManualOnly {
+			cs.ManualOnly = true
+			cs.Why = fmt.Sprintf("second time the host went down within %s (also %s)", CrashManualWindow, t.UTC().Format(time.RFC3339))
+		}
+	}
+	prev = append(prev, now)
+	if len(prev) > 20 {
+		prev = prev[len(prev)-20:]
+	}
+	var b strings.Builder
+	for _, t := range prev {
+		b.WriteString(t.UTC().Format(time.RFC3339) + "\n")
+	}
+	if err := os.WriteFile(filepath.Join(m.stateDir, crashHistory), []byte(b.String()), 0o644); err != nil {
+		log.Printf("maintenance: write crash history: %v", err)
+	}
+	for name, rec := range m.healthRecs {
+		if rec.State == api.HealthSuspended {
+			cs.PreSuspended = append(cs.PreSuspended, name)
+		}
+	}
+	sort.Strings(cs.PreSuspended)
+	m.crash = cs
+	m.saveCrashLocked()
+	if cs.ManualOnly {
+		log.Printf("maintenance: released only by hand: %s", cs.Why)
+	} else {
+		log.Printf("maintenance: releases itself after %s below %.0f °C with every DUT passing its self-check", CrashReleaseCoolFor, m.crashResumeC())
+	}
+}
+
+func (m *Manager) crashResumeC() float64 {
+	if m.thermal != nil {
+		return m.thermal.cfg.ResumeC
+	}
+	return DefaultThermal.ResumeC
+}
+
+func (m *Manager) saveCrashLocked() {
+	if m.stateDir == "" {
+		return
+	}
+	p := filepath.Join(m.stateDir, crashFile)
+	if m.crash == nil {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			log.Printf("maintenance: remove %s: %v", p, err)
+		}
+		return
+	}
+	raw, _ := json.Marshal(m.crash)
+	if err := os.WriteFile(p, raw, 0o644); err != nil {
+		log.Printf("maintenance: write %s: %v", p, err)
+	}
+}
+
+// loadCrashLocked: a crash cordon still open from before a daemon restart (same boot).
+func (m *Manager) loadCrashLocked() {
+	if m.stateDir == "" || !m.cordoned {
+		return
+	}
+	raw, err := os.ReadFile(filepath.Join(m.stateDir, crashFile))
+	if err != nil {
+		return
+	}
+	var cs crashState
+	if json.Unmarshal(raw, &cs) == nil && !cs.At.IsZero() {
+		m.crash = &cs
+	}
+}
+
+// crashAutoReleaseLocked checks, after each temperature reading and each probe, whether a
+// crash cordon may lift itself; it lifts it, or says what it waits for.
+func (m *Manager) crashAutoReleaseLocked(ctx context.Context) {
+	cs := m.crash
+	if cs == nil || !m.cordoned {
+		return
+	}
+	now := m.now()
+	kind, status := "waiting", ""
+	cool, dut := m.crashCoolLocked(now), ""
+	switch {
+	case cs.ManualOnly:
+		kind, status = "manual", "released only by hand: "+cs.Why
+	case cool != "" && strings.HasPrefix(cool, "stays"):
+		kind, status = "stays", cool
+	default:
+		dut = m.crashSelfCheckLocked(cs)
+		switch {
+		case strings.HasPrefix(dut, "stays"):
+			kind, status = "stays", dut
+		case cool != "" || dut != "":
+			status = strings.TrimSpace("waiting: " + strings.TrimPrefix(cool, "waiting: ") + sepIf(cool, dut) + strings.TrimPrefix(dut, "waiting: "))
+		}
+	}
+	if status == "" { // cool long enough, every DUT checked: release
+		reason := fmt.Sprintf("%s below %.0f °C and every DUT passed its self-check since the host came back (went down %s)",
+			CrashReleaseCoolFor, m.crashResumeC(), cs.At.UTC().Format(time.RFC3339))
+		log.Printf("maintenance: RELEASED ITSELF: %s", reason)
+		m.appendHealthEventLocked(api.HealthEvent{Time: now, Component: "host:maintenance", From: "maintenance", To: "released", Reason: reason})
+		m.crash = nil
+		m.saveCrashLocked()
+		m.uncordonLocked(ctx)
+		return
+	}
+	cs.status = status
+	if kind != cs.kind {
+		cs.kind = kind
+		log.Printf("maintenance: crash cordon %s", status)
+		if kind != "waiting" {
+			m.appendHealthEventLocked(api.HealthEvent{Time: now, Component: "host:maintenance", From: "maintenance", To: kind, Reason: status})
+		}
+	}
+}
+
+func sepIf(a, b string) string {
+	if a != "" && b != "" {
+		return "; "
+	}
+	return ""
+}
+
+// crashCoolLocked: "" when the host has been below the resume temperature for
+// CrashReleaseCoolFor; else "waiting: ..." or "stays: ..." (temperature not known).
+func (m *Manager) crashCoolLocked(now time.Time) string {
+	g := m.thermal
+	if g == nil {
+		return "stays: the temperature can't be read (thermal guard off)"
+	}
+	if g.errText != "" || g.state == "" || g.state == api.ThermalUnreadable {
+		e := g.errText
+		if e == "" {
+			e = "no reading yet"
+		}
+		return "stays: the temperature can't be read (" + e + ")"
+	}
+	if g.coolSince.IsZero() {
+		return fmt.Sprintf("waiting: %.1f °C, not below %.0f", g.tempC, g.cfg.ResumeC)
+	}
+	if d := now.Sub(g.coolSince); d < CrashReleaseCoolFor {
+		return fmt.Sprintf("waiting: below %.0f °C for %s of %s", g.cfg.ResumeC, d.Truncate(time.Second), CrashReleaseCoolFor)
+	}
+	return ""
+}
+
+// crashSelfCheckLocked: "" when every DUT (not suspended before the crash) has passed a
+// health probe since the host came back and is ok; "stays: ..." when one failed;
+// "waiting: ..." while some are still unchecked.
+func (m *Manager) crashSelfCheckLocked(cs *crashState) string {
+	if !m.healthOn {
+		return "stays: the DUT self-check is off (--health)"
+	}
+	pre := map[string]bool{}
+	for _, n := range cs.PreSuspended {
+		pre[n] = true
+	}
+	seen := map[string]bool{}
+	var failed, unchecked []string
+	total := 0
+	for i := range m.units {
+		for _, c := range m.units[i].Components {
+			if seen[c.Name] || pre[c.Name] {
+				continue
+			}
+			seen[c.Name] = true
+			total++
+			rec := m.healthRecs[c.Name]
+			switch {
+			case rec.LastProbeAt.IsZero() || rec.LastProbeAt.Before(cs.At):
+				unchecked = append(unchecked, c.Name)
+			case rec.History&1 != 0 || rec.State != api.HealthOK:
+				failed = append(failed, c.Name)
+			}
+		}
+	}
+	sort.Strings(failed)
+	if len(failed) > 0 {
+		return "stays: DUT self-check failed: " + strings.Join(failed, ", ")
+	}
+	if len(unchecked) > 0 {
+		return fmt.Sprintf("waiting: DUT self-check %d of %d passed", total-len(unchecked), total)
+	}
+	return ""
+}
+
+func (m *Manager) appendHealthEventLocked(ev api.HealthEvent) {
+	m.healthEvents = append(m.healthEvents, ev)
+	if len(m.healthEvents) > maxHealthEvents {
+		m.healthEvents = m.healthEvents[len(m.healthEvents)-maxHealthEvents:]
 	}
 }

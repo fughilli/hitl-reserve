@@ -79,6 +79,8 @@ type thermalGuard struct {
 	hotN    uint64 // times it went hot
 	downN   uint64 // times a hot spell outlasted RigDownAfter
 	down    bool   // this hot spell has outlasted RigDownAfter
+	// coolSince: since when every reading was below ResumeC (zero: not now, or unreadable).
+	coolSince time.Time
 }
 
 // WithThermal turns the host thermal guard on with these thresholds.
@@ -133,8 +135,15 @@ func (m *Manager) ObserveThermal(ctx context.Context, rd ThermalReading) {
 	if g == nil {
 		return
 	}
+	defer m.crashAutoReleaseLocked(ctx) // (before the unlock: deferred later, runs first)
 	now := m.now()
 	g.samples++
+	switch {
+	case rd.Err != nil || rd.TempC >= g.cfg.ResumeC:
+		g.coolSince = time.Time{}
+	case g.coolSince.IsZero():
+		g.coolSince = now
+	}
 	from := g.state
 	to := from
 	reason := ""

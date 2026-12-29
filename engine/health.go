@@ -189,6 +189,7 @@ func (m *Manager) EndProbe(ctx context.Context, name, kind string, err error) {
 		}
 	}
 	m.reconcileLocked(ctx)
+	m.crashAutoReleaseLocked(ctx)
 }
 
 // gateUnitsLocked withholds the named units' components until each has passed a
