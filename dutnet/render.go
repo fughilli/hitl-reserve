@@ -26,45 +26,54 @@ const (
 var Expiry = 2 * time.Minute // a var for the tests
 
 // Ruleset renders the whole table, replacing any earlier one, as one nft
-// transaction. The sets "refused" and "unknown" record who was turned away, or
-// reached a station nobody owns, for the daemon to log.
+// transaction. The sets "refused", "unknown" and "early" record who was turned away,
+// reached a station nobody owns, or tried a station before the daemon knew the
+// container, for the daemon to log.
 //
 // A refused connection is answered (ICMP administratively prohibited), so it fails
 // at once with "No route to host" instead of a long timeout. An unknown one under
 // UnknownDeny is dropped: a board that got its address a moment ago is unknown until
-// the next lease read, and the retried SYN then gets through.
+// the next lease read, and the retried SYN then gets through. The same goes for a
+// container the daemon has not read yet.
 func Ruleset(iface, mode, unknown string, p Plan) string {
-	refuse, stranger := "reject with icmp admin-prohibited", "accept"
+	refuse, stranger, early := "reject with icmp admin-prohibited", "accept", "drop"
 	if unknown == UnknownDeny {
 		stranger = "drop"
 	}
 	if mode == ModeObserve {
-		refuse, stranger = "accept", "accept"
+		refuse, stranger, early = "accept", "accept", "accept"
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "add table ip %[1]s\ndelete table ip %[1]s\n", Table)
-	fmt.Fprintf(&b, `table ip %s {
+	fmt.Fprintf(&b, `table ip %[1]s {
 	set guarded { type ipv4_addr; flags timeout; }
+	set bridges { type ifname; flags timeout; }
 	set own { type ipv4_addr . ipv4_addr; }
 	set taken { type ipv4_addr . ipv4_addr; }
 	set refused { type ipv4_addr . ipv4_addr; size 4096; flags dynamic,timeout; timeout 10m; }
 	set unknown { type ipv4_addr . ipv4_addr; size 4096; flags dynamic,timeout; timeout 10m; }
+	set early { type ipv4_addr . ipv4_addr; size 4096; flags dynamic,timeout; timeout 10m; }
 	chain forward {
 		type filter hook forward priority filter - 10; policy accept;
-		oifname %q ip saddr @guarded goto boards
+		oifname %[2]q ip saddr @guarded goto boards
+		oifname %[2]q iifname @bridges goto hold
+	}
+	chain hold {
+		update @early { ip saddr . ip daddr }
+		%[5]s
 	}
 	chain boards {
 		ip saddr . ip daddr @own accept
 		ip saddr . ip daddr @taken goto refuse
 		update @unknown { ip saddr . ip daddr }
-		%s
+		%[3]s
 	}
 	chain refuse {
 		update @refused { ip saddr . ip daddr }
-		%s
+		%[4]s
 	}
 }
-`, Table, iface, stranger, refuse)
+`, Table, iface, stranger, refuse, early)
 	b.WriteString(elements(p))
 	return b.String()
 }
@@ -72,7 +81,7 @@ func Ruleset(iface, mode, unknown string, p Plan) string {
 // Update renders a transaction that swaps the sets' contents in an existing table.
 func Update(p Plan) string {
 	var b strings.Builder
-	for _, s := range []string{"guarded", "own", "taken"} {
+	for _, s := range []string{"guarded", "bridges", "own", "taken"} {
 		fmt.Fprintf(&b, "flush set ip %s %s\n", Table, s)
 	}
 	b.WriteString(elements(p))
@@ -98,6 +107,11 @@ func elements(p Plan) string {
 		return out
 	}
 	add("guarded", guarded)
+	if p.Bridge != "" {
+		// A little less than guarded: when the daemon stays away, the containers it knew
+		// must not be held back for a moment as the two expire.
+		add("bridges", []string{fmt.Sprintf("%q timeout %ds", p.Bridge, int(Expiry.Seconds())-5)})
+	}
 	add("own", pairs(p.Own))
 	add("taken", pairs(p.Taken))
 	return b.String()

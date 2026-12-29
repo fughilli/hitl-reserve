@@ -381,6 +381,10 @@ bridge network) limits each container to its own boards:
   `--dut-net-unknown allow|deny` (default `allow`; both are logged). The holder makes it
   its own with `POST /reservation/{id}/wifi {"ip": "…"}`; claims survive a daemon restart
   and end when another station has the address.
+- A container that has only just started is held back from the boards (dropped, so a
+  connection attempt is retried and gets through) until the daemon knows its reservation:
+  usually under a second, or until the new daemon is up when a restart interrupts a start.
+  This applies to every container on `--dut-net-bridge` (default `podman0`).
 - Only traffic from a reservation's container out of `--wifi-iface` is touched. Boards
   reached over another network are not filtered.
 
@@ -389,7 +393,7 @@ the log says `dutnet: ERROR … NOT isolated`; the rules expire by themselves tw
 after the daemon stops renewing them. With `--net-host` or a runner without containers it
 cannot work at all. Every refusal is logged with the reservation, address and owning unit,
 and noted on the reservation. Metrics: `hitl_dutnet_up`, `hitl_dutnet_failures_total`,
-`hitl_dutnet_refused_total`, `hitl_dutnet_unknown_total`.
+`hitl_dutnet_refused_total`, `hitl_dutnet_unknown_total`, `hitl_dutnet_early_total`.
 
 ### Logic-analyzer ops
 

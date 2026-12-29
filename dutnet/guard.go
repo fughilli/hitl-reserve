@@ -18,7 +18,14 @@ const (
 	hostEvery   = 500 * time.Millisecond
 	reportEvery = 5 * time.Second
 	nagEvery    = time.Minute // repeat an unresolved error this often
+
+	// addrGrace is how long an environment may have no readable address before
+	// containers the daemon does not know are no longer held back: it would be one of them.
+	addrGrace = 30 * time.Second
 )
+
+// DefaultBridge is podman's default container bridge.
+const DefaultBridge = "podman0"
 
 // Host is what the guard reads from the daemon.
 type Host interface {
@@ -46,20 +53,25 @@ type Stats struct {
 	Failures int // updates that failed
 	Refused  int // container/station pairs refused (observe: that would have been)
 	Strange  int // container/station pairs that involved an unknown station
+	Early    int // container/station pairs held back: the container was not known yet
 }
 
 // Guard keeps the rules in step with the reservations and the AP's stations.
 type Guard struct {
 	Iface, Mode, Unknown string
-	Host                 Host
-	NFT                  NFT
-	now                  func() time.Time
+	// Bridge is the container bridge whose not yet known containers are held back
+	// from the boards; "" holds nobody back.
+	Bridge string
+	Host   Host
+	NFT    NFT
+	now    func() time.Time
 
 	mu      sync.Mutex
 	envs    []Env // with IPs
 	boards  []Board
 	owners  map[string]Owner
-	ready   bool // envs and boards have been read once
+	ready   bool                 // envs and boards have been read once
+	lost    map[string]time.Time // env id -> since when it has no readable address
 	stats   Stats
 	applied *Plan // what the kernel has; nil = (re)create the table
 	renewed time.Time
@@ -69,7 +81,7 @@ type Guard struct {
 
 // New returns a Guard for the AP interface iface.
 func New(iface, mode, unknown string, h Host, nft NFT) *Guard {
-	return &Guard{Iface: iface, Mode: mode, Unknown: unknown, Host: h, NFT: nft, now: time.Now,
+	return &Guard{Iface: iface, Bridge: DefaultBridge, Mode: mode, Unknown: unknown, Host: h, NFT: nft, now: time.Now,
 		nagged: map[string]time.Time{}, seen: map[string]map[Pair]bool{},
 		stats: Stats{Mode: mode, Unknown: unknown}}
 }
@@ -114,13 +126,14 @@ func (g *Guard) ReadHost(ctx context.Context) {
 		ip[e.ID] = e.IP
 	}
 	g.mu.Unlock()
-	out := envs[:0:0]
+	out, lost := envs[:0:0], map[string]time.Time{}
 	for _, e := range envs {
 		if e.IP = ip[e.ID]; e.IP == "" {
 			a, err := g.Host.EnvIP(ctx, e.ID)
 			if err != nil || a == "" {
-				g.nag("env "+e.ID, "ERROR: no address for the container of reservation %s (%s, unit %s): it is NOT isolated, its traffic is allowed: %v",
-					e.Reservation, e.Owner, e.Unit, err)
+				lost[e.ID] = g.now()
+				g.nag("env "+e.ID, "ERROR: no address for the container of reservation %s (%s, unit %s): the boards are held back from it for %s, then it is NOT isolated and its traffic is allowed: %v",
+					e.Reservation, e.Owner, e.Unit, addrGrace, err)
 				continue
 			}
 			e.IP = a
@@ -128,7 +141,12 @@ func (g *Guard) ReadHost(ctx context.Context) {
 		out = append(out, e)
 	}
 	g.mu.Lock()
-	g.envs, g.boards, g.ready = out, boards, true
+	for id := range lost {
+		if since, ok := g.lost[id]; ok {
+			lost[id] = since
+		}
+	}
+	g.envs, g.boards, g.lost, g.ready = out, boards, lost, true
 	g.mu.Unlock()
 }
 
@@ -152,6 +170,12 @@ func (g *Guard) Sync(ctx context.Context) {
 	}
 	owners := Owners(g.boards, stations, claims)
 	plan := Make(g.envs, owners)
+	plan.Bridge = g.Bridge
+	for _, since := range g.lost {
+		if g.now().Sub(since) >= addrGrace {
+			plan.Bridge = ""
+		}
+	}
 	g.owners = owners
 	first := g.applied == nil
 	due := first || !reflect.DeepEqual(*g.applied, plan) || g.now().Sub(g.renewed) >= Expiry/4
@@ -188,11 +212,11 @@ func (g *Guard) Sync(ctx context.Context) {
 	}
 }
 
-// Report logs each container/station pair the rules refused, or that involved an
-// unknown station, once per expiry of the kernel's record (10 min), and tells the
+// Report logs each container/station pair the rules refused, held back, or that
+// involved an unknown station, once per expiry of the kernel's record (10 min), and tells the
 // reservation's holder about a refusal.
 func (g *Guard) Report(ctx context.Context) {
-	for _, set := range []string{"refused", "unknown"} {
+	for _, set := range []string{"refused", "unknown", "early"} {
 		out, err := g.NFT(ctx, "", "-j", "list", "set", "ip", Table, set)
 		if err != nil {
 			continue // no table (yet); Sync reports a table it cannot make
@@ -216,10 +240,13 @@ func (g *Guard) Report(ctx context.Context) {
 			}
 		}
 		g.seen[set] = cur
-		if set == "refused" {
+		switch set {
+		case "refused":
 			g.stats.Refused += len(fresh)
-		} else {
+		case "unknown":
 			g.stats.Strange += len(fresh)
+		case "early":
+			g.stats.Early += len(fresh)
 		}
 		type line struct{ res, text string }
 		var lines []line
@@ -230,7 +257,7 @@ func (g *Guard) Report(ctx context.Context) {
 		g.mu.Unlock()
 		for _, l := range lines {
 			log.Printf("dutnet: %s", l.text)
-			if l.res != "" && (set == "refused" || g.Unknown == UnknownDeny) && g.Mode == ModeEnforce {
+			if l.res != "" && set != "early" && (set == "refused" || g.Unknown == UnknownDeny) && g.Mode == ModeEnforce {
 				g.Host.Note(l.res, l.text)
 			}
 		}
@@ -246,6 +273,16 @@ func (g *Guard) describeLocked(set string, p Pair) (reservation, text string) {
 			reservation = e.Reservation
 			who = fmt.Sprintf("reservation %s (%s, unit %s)", e.Reservation, e.Owner, e.Unit)
 		}
+	}
+	if set == "early" {
+		verdict := "held back"
+		if g.Mode == ModeObserve {
+			verdict = "would hold back"
+		}
+		if reservation == "" {
+			who = "a container no reservation is known for (" + p.Src + ")"
+		}
+		return reservation, fmt.Sprintf("%s %s -> %s: the container had only just started", verdict, who, p.Dst)
 	}
 	if set == "unknown" {
 		verdict := "allowed"

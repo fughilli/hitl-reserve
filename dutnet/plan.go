@@ -19,9 +19,13 @@
 // A station none of these names is UNKNOWN (e.g. firmware on a per-boot random MAC).
 // Unknown is its own case, allowed or refused by policy, and logged either way.
 //
+// A container on the bridge that no reservation is known for yet has only just been
+// started, or was started as the daemon stopped. It is held back from the boards until
+// the daemon has read it, usually within a second of the reservation's start.
+//
 // The rules (render.go) live in one nftables table of our own and fail open: they
-// only bind containers listed in a set whose entries expire unless the daemon keeps
-// renewing them, so a dead daemon, a failed update or a rollback to a daemon without
+// only bind containers listed in a set (and hold back others on a bridge listed in
+// another) whose entries expire unless the daemon keeps renewing them, so a dead daemon, a failed update or a rollback to a daemon without
 // this package leaves traffic flowing, never a board cut off for good.
 package dutnet
 
@@ -60,6 +64,7 @@ type Plan struct {
 	Guarded []string // container addresses the rules bind
 	Own     []Pair   // reachable: the reservation's own boards
 	Taken   []Pair   // refused: a board, or a claimed station, that is not the reservation's
+	Bridge  string   // hold back containers on this bridge that are not in Guarded; "" = don't
 }
 
 // Owner says whose station an address is.

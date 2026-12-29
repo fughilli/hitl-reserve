@@ -20,6 +20,7 @@ import (
 
 type dutNetConfig struct {
 	Mode, Unknown, NFT, StateDir string
+	Bridge                       string   // --dut-net-bridge
 	HostNet                      bool     // --net-host
 	BoardMACs                    []string // --board-mac SERIAL=MAC
 }
@@ -81,7 +82,9 @@ func newDutGuard(cfg dutNetConfig, mgr *engine.Manager, run runner.Runner, st *w
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
-	return dutnet.New(st.Iface(), cfg.Mode, cfg.Unknown, dutHost{mgr, ipr, st, parseBoardMACs(cfg.BoardMACs)}, nft), nil
+	g := dutnet.New(st.Iface(), cfg.Mode, cfg.Unknown, dutHost{mgr, ipr, st, parseBoardMACs(cfg.BoardMACs)}, nft)
+	g.Bridge = cfg.Bridge
+	return g, nil
 }
 
 type envIPer interface {
@@ -176,4 +179,5 @@ func writeDutNetMetrics(w io.Writer, host, workspace string, g *dutnet.Guard) {
 	mw.Counter("hitl_dutnet_failures_total", "Filter updates that failed.", float64(s.Failures), l...)
 	mw.Counter("hitl_dutnet_refused_total", "Container/board pairs refused (mode observe: that enforce would refuse).", float64(s.Refused), l...)
 	mw.Counter("hitl_dutnet_unknown_total", "Container/station pairs where no unit or claim owns the station.", float64(s.Strange), l...)
+	mw.Counter("hitl_dutnet_early_total", "Container/station pairs held back because the container had only just started (mode observe: that enforce would hold back).", float64(s.Early), l...)
 }
