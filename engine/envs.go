@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"github.com/fughilli/hitl-reserve/api"
 	"github.com/fughilli/hitl-reserve/runner"
 )
 
@@ -19,7 +18,7 @@ func (m *Manager) ActiveEnvs() []EnvInfo {
 	defer m.mu.Unlock()
 	var out []EnvInfo
 	for _, r := range m.items {
-		if r.State != api.StateActive {
+		if !m.runningLocked(r) {
 			continue
 		}
 		for i, u := range unitsOf(r) {

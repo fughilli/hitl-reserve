@@ -247,14 +247,14 @@ func TestStartFailureDropsAndContinues(t *testing.T) {
 	m := New("h", time.Minute, fr, WithUnits([]runner.Unit{{Name: "u0"}, {Name: "u1"}}))
 	ctx := context.Background()
 
-	// u0 start fails; the reservation should be dropped and the next placement (u1)
+	// u0 start fails; the reservation should end and the next placement (u1)
 	// still succeed for a following waiter.
 	a := m.Reserve(ctx, api.ReserveRequest{Owner: "a", SSHPublicKey: "k", Unit: "u0"})
 	if a.State != api.StateReleased {
 		t.Fatalf("failed-start reservation should come back released, got %s", a.State)
 	}
-	if _, err := m.Get(a.ID); err != ErrNotFound {
-		t.Fatalf("failed-start reservation should be dropped, got %v", err)
+	if v := mustGet(t, m, a.ID); v.State != api.StateReleased || v.Message != a.Message || v.Message == "" {
+		t.Fatalf("failed-start reservation should stay readable with its reason, got %+v", v)
 	}
 	b := m.Reserve(ctx, api.ReserveRequest{Owner: "b", SSHPublicKey: "k", Unit: "u1"})
 	if b.State != api.StateActive {

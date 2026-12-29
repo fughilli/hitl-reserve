@@ -296,11 +296,11 @@ func withinNote(within string) string {
 func (m *Manager) ActiveUnits(id string) ([]runner.Unit, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	r := m.findLocked(id)
+	r := m.visibleLocked(id)
 	if r == nil {
 		return nil, ErrNotFound
 	}
-	if r.State != api.StateActive {
+	if r.State != api.StateActive || m.starting[id] != nil {
 		return nil, ErrNotActive
 	}
 	var out []runner.Unit

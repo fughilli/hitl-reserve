@@ -16,7 +16,6 @@ import (
 	"reflect"
 	"sort"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/fughilli/hitl-reserve/api"
@@ -93,9 +92,17 @@ type Manager struct {
 	// marker is kept in memory only — used by tests and marker-less deployments).
 	stateDir string
 
-	// slow is the status from just before a runner Start/Stop that is running now (they
-	// take seconds, under mu); nil otherwise. See Status.
-	slow atomic.Pointer[api.Status]
+	// starting: grants whose environments are being brought up. Inside the manager such
+	// a reservation is active (its units are taken); clients see it as queued until its
+	// environments run (start.go). stopping: reservations whose environments are being
+	// torn down; clients no longer see them, their units are not free yet.
+	starting map[string]*startOp
+	stopping map[string]bool
+	async    bool           // WithAsyncStart
+	closing  bool           // Close was called: grant nothing more
+	hostUp   bool           // the hook was last told "first active", not "all idle"
+	starts   sync.WaitGroup // background starts under way
+	runMu    sync.Mutex     // one runner Start/Stop at a time; never wait for mu while holding it
 
 	mu    sync.Mutex
 	items []*api.Reservation  // admission order; several may be Active (one per unit)
@@ -171,7 +178,7 @@ type Manager struct {
 
 	// Unit health (health.go): per-component records, components under a probe or
 	// awaiting their post-release check, the recent state changes, and snapshots of
-	// reservations failed as rig-down (so GET still explains them).
+	// reservations the daemon failed (so GET still explains them).
 	healthOn     bool
 	healthTh     health.Thresholds
 	healthRecs   map[string]health.Record
@@ -290,6 +297,7 @@ func New(host string, lease time.Duration, run runner.Runner, opts ...Option) *M
 		adopting: map[string][]runner.Unit{}, partialSpec: map[string]string{},
 		missingBusy: map[string]bool{},
 		healthRecs:  map[string]health.Record{}, probing: map[string]bool{}, gate: map[string]bool{},
+		starting: map[string]*startOp{}, stopping: map[string]bool{},
 		healthKick: make(chan struct{}, 1), ended: map[string]*api.Reservation{},
 	}
 	for k, v := range DefaultAging {
@@ -449,14 +457,12 @@ func (m *Manager) Reserve(ctx context.Context, req api.ReserveRequest) *api.Rese
 	if v := m.viewLocked(r.ID); v != nil {
 		return v
 	}
-	if v, ok := m.ended[r.ID]; ok { // failed as rig-down: only suspended units serve it
+	if v, ok := m.ended[r.ID]; ok { // no unit that serves it is up, or its start failed
 		cp := *v
 		return &cp
 	}
-	// reconcile dropped it (an immediate start failed). Surface that as a released
-	// snapshot rather than nil, so the caller gets a diagnosable response.
-	return &api.Reservation{ID: r.ID, Owner: r.Owner, State: api.StateReleased, CreatedAt: now,
-		Priority: class, Message: "failed to start environment"}
+	// Ended by another call since: its client asks for it and finds it gone.
+	return &api.Reservation{ID: r.ID, Owner: r.Owner, State: api.StateReleased, CreatedAt: now, Priority: class}
 }
 
 // Get returns a snapshot of one reservation.
@@ -481,11 +487,11 @@ var ErrNotActive = errors.New("reservation is not active")
 func (m *Manager) ActiveUnit(id string) (runner.Unit, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	r := m.findLocked(id)
+	r := m.visibleLocked(id)
 	if r == nil {
 		return runner.Unit{}, ErrNotFound
 	}
-	if r.State != api.StateActive {
+	if r.State != api.StateActive || m.starting[id] != nil {
 		return runner.Unit{}, ErrNotActive
 	}
 	for _, u := range m.units {
@@ -500,7 +506,7 @@ func (m *Manager) ActiveUnit(id string) (runner.Unit, error) {
 func (m *Manager) Heartbeat(id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	r := m.findLocked(id)
+	r := m.visibleLocked(id)
 	if r == nil {
 		return ErrNotFound
 	}
@@ -516,7 +522,7 @@ func (m *Manager) Heartbeat(id string) error {
 func (m *Manager) AppendNote(id, author, text string) (*api.Reservation, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	r := m.findLocked(id)
+	r := m.visibleLocked(id)
 	if r == nil {
 		return nil, ErrNotFound
 	}
@@ -531,7 +537,7 @@ func (m *Manager) AppendNote(id, author, text string) (*api.Reservation, error) 
 func (m *Manager) SetAnnotation(id, key, val string) (*api.Reservation, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	r := m.findLocked(id)
+	r := m.visibleLocked(id)
 	if r == nil {
 		return nil, ErrNotFound
 	}
@@ -541,65 +547,6 @@ func (m *Manager) SetAnnotation(id, key, val string) (*api.Reservation, error) {
 	r.Annotations[key] = val
 	m.persistLocked()
 	return m.viewLocked(id), nil
-}
-
-// Release ends a reservation. If active, its environment is torn down and the next
-// compatible waiter is promoted.
-func (m *Manager) Release(ctx context.Context, id, reason string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	idx := m.indexLocked(id)
-	if idx < 0 {
-		return ErrNotFound
-	}
-	r := m.items[idx]
-	wasActive := r.State == api.StateActive
-	m.cReleases++
-	log.Printf("release: id=%s class=%s reason=%q wasActive=%v", id, r.Priority, reason, wasActive)
-	if reason == reasonLeaseExpired && m.apOnLocked() {
-		m.ap.Withdraw(id) // its client is gone: its DUTs not joining says nothing of the AP
-	}
-	if wasActive {
-		m.cHoldEnds++
-		if reason == reasonLeaseExpired {
-			m.cHoldsLost++
-		}
-		for i := range unitsOf(r) {
-			var err error
-			m.slowLocked(func() { err = m.run.Stop(ctx, envID(id, i)) })
-			if err != nil {
-				log.Printf("release: stop environment %s: %v", envID(id, i), err)
-			}
-		}
-		if r.StartedAt != nil && reason != reasonLeaseExpired {
-			m.recordHoldLocked(r.UnitType, m.now().Sub(*r.StartedAt))
-			m.recordEstimateLocked(r, m.now().Sub(*r.StartedAt))
-		}
-		outcome := OutcomeReleased
-		switch reason {
-		case reasonLeaseExpired:
-			outcome = OutcomeExpired
-		case ReasonCancelled:
-			outcome = OutcomeCancelled
-		}
-		m.capOnHoldEndLocked(r, outcome)
-	} else {
-		m.capOnAbandonLocked(r)
-	}
-	held := unitsOf(r)
-	m.removeLocked(id)
-	if wasActive {
-		m.gateUnitsLocked(held) // checked before the next grant
-		for _, unit := range held {
-			m.markUnitProgressLocked(unit) // the queue is draining for every waiter this unit serves
-		}
-	}
-	m.reconcileLocked(ctx)
-	if wasActive && !m.anyActiveLocked() {
-		m.hookAllIdle(ctx)
-		m.signalDrainedLocked()
-	}
-	return nil
 }
 
 // signalDrainedLocked wakes anyone blocked on full drain (Cordon(wait)) by closing
@@ -626,7 +573,7 @@ func (m *Manager) ReapExpired(ctx context.Context) {
 	now := m.now()
 	var expired []string
 	for _, r := range m.items {
-		if r.ExpiresAt != nil && now.After(*r.ExpiresAt) {
+		if m.visibleLocked(r.ID) != nil && r.ExpiresAt != nil && now.After(*r.ExpiresAt) {
 			expired = append(expired, r.ID)
 		}
 	}
@@ -710,31 +657,9 @@ func (m *Manager) SyncUnits(ctx context.Context, units []runner.Unit) (added, re
 var BoardProbe = runner.ProbeBoard
 
 // Status returns the host overview: every unit with its holder, plus a summary.
-//
-// It never waits for an environment to start or stop: meanwhile it answers with the
-// state from just before that call.
 func (m *Manager) Status() api.Status {
-	for {
-		if s := m.slow.Load(); s != nil {
-			return *s
-		}
-		if m.mu.TryLock() {
-			defer m.mu.Unlock()
-			return m.statusLocked()
-		}
-		time.Sleep(time.Millisecond) // mu is held briefly, or slow is about to be set
-	}
-}
-
-// slowLocked runs a runner call that may take seconds, with Status served meanwhile.
-func (m *Manager) slowLocked(call func()) {
-	s := m.statusLocked()
-	m.slow.Store(&s)
-	defer m.slow.Store(nil)
-	call()
-}
-
-func (m *Manager) statusLocked() api.Status {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	s := api.Status{
 		Host:          m.host,
 		Workspace:     m.workspace,
@@ -770,7 +695,7 @@ func (m *Manager) statusLocked() api.Status {
 	holders := map[string]*api.Reservation{}
 	for _, r := range m.items {
 		if r.State == api.StateActive {
-			v := m.viewLocked(r.ID)
+			v := snapshot(r)
 			for _, u := range unitsOf(r) {
 				holders[u] = v
 			}
@@ -1093,15 +1018,23 @@ func (m *Manager) indexLocked(id string) int {
 }
 
 func (m *Manager) viewLocked(id string) *api.Reservation {
-	i := m.indexLocked(id)
-	if i < 0 {
+	r := m.visibleLocked(id)
+	if r == nil {
 		return nil
 	}
-	cp := *m.items[i]
-	cp.Position = 0
-	if cp.State == api.StateQueued {
-		m.annotateQueuedLocked(&cp, m.queueModelLocked())
+	cp := snapshot(r)
+	if m.starting[id] != nil {
+		asStarting(cp, m.now())
+	} else if cp.State == api.StateQueued {
+		m.annotateQueuedLocked(cp, m.queueModelLocked())
 	}
+	return cp
+}
+
+// snapshot copies a reservation as the manager sees it.
+func snapshot(r *api.Reservation) *api.Reservation {
+	cp := *r
+	cp.Position = 0
 	// Deep-copy the scratchpad and annotations so the returned snapshot never
 	// aliases the live state a later AppendNote/SetAnnotation would mutate.
 	if len(cp.Scratchpad) > 0 {
@@ -1201,100 +1134,6 @@ func (m *Manager) evictUnitLocked(name string) {
 	}
 }
 
-// reconcileLocked brings up environments for every queued reservation that can
-// start, each fed its best-fitting free units. Loops until nothing more can start,
-// so a batch of reservations fills all units and a failed start doesn't strand the
-// rest. A shaped reservation starts all of its members or none.
-func (m *Manager) reconcileLocked(ctx context.Context) {
-	m.failRigDownLocked()
-	for {
-		wasIdle := !m.anyActiveLocked()
-		units, head := m.nextAssignmentLocked()
-		if head == nil {
-			m.refreshProgressLocked()
-			m.persistLocked()
-			m.notePlanLocked()
-			return
-		}
-		t0 := m.now()
-		eps := make([]*api.Endpoint, 0, len(units))
-		var startErr error
-		failedOn := ""
-		for i, unit := range units {
-			var ep *api.Endpoint
-			var err error
-			m.slowLocked(func() {
-				ep, err = m.run.Start(ctx, envID(head.ID, i), head.Owner, m.keys[head.ID], *unit)
-			})
-			if err != nil {
-				startErr, failedOn = err, unit.Name
-				for j := 0; j < i; j++ { // all or nothing: tear down the members already up
-					var serr error
-					m.slowLocked(func() { serr = m.run.Stop(ctx, envID(head.ID, j)) })
-					if serr != nil {
-						log.Printf("reconcile: stop %s after a failed gang start: %v", envID(head.ID, j), serr)
-					}
-				}
-				break
-			}
-			eps = append(eps, ep)
-		}
-		if startErr != nil {
-			log.Printf("reconcile: start environment for %s on %s failed: %v", head.ID, failedOn, startErr)
-			m.cStartFailures++
-			m.addBusyLocked(failedOn, head.Priority, OutcomeStartFailed, m.now().Sub(t0))
-			head.Message = "failed to start environment: " + startErr.Error()
-			m.recordStartMismatchLocked(head, startErr)
-			m.removeLocked(head.ID)
-			continue
-		}
-		now := m.now()
-		m.observeWaitLocked(head, ResultActivated, now.Sub(head.CreatedAt))
-		head.State = api.StateActive
-		head.StartedAt = &now
-		m.noteStartLocked(head.ID, now)
-		m.noteAPGrantLocked(head, units, now)
-		// Keep the heartbeat-driven expiry: activation is not a sign of life. Granting
-		// a fresh lease here let a waiter whose client died while queued (a cancelled
-		// CI job) hold the unit for one more full lease with nobody on it — on the
-		// splanc fleet 99 such holds burned ~50 unit-hours in a week. A live client
-		// heartbeats while queued, so its expiry is already recent.
-		if head.ExpiresAt == nil {
-			exp := now.Add(m.lease)
-			head.ExpiresAt = &exp
-		}
-		ep0 := eps[0]
-		head.Endpoint = ep0
-		head.Unit = units[0].Name
-		head.UnitType = units[0].Type
-		if len(units) > 1 {
-			head.Units, head.UnitTypes, head.Endpoints = nil, nil, nil
-			for _, ep := range eps {
-				if ep != nil {
-					head.Endpoints = append(head.Endpoints, *ep)
-				} else {
-					head.Endpoints = append(head.Endpoints, api.Endpoint{})
-				}
-			}
-			for _, u := range units {
-				head.Units = append(head.Units, u.Name)
-				head.UnitTypes = append(head.UnitTypes, u.Type)
-			}
-		}
-		m.cActivations++
-		if len(units) > 1 {
-			log.Printf("reconcile: id=%s class=%s active units=%v endpoint=%s:%d (waited %s)",
-				head.ID, head.Priority, head.Units, ep0.Host, ep0.Port, now.Sub(head.CreatedAt).Round(time.Second))
-		} else {
-			log.Printf("reconcile: id=%s class=%s active unit=%s endpoint=%s:%d (waited %s)",
-				head.ID, head.Priority, head.Unit, ep0.Host, ep0.Port, now.Sub(head.CreatedAt).Round(time.Second))
-		}
-		if wasIdle {
-			m.hookFirstActive(ctx)
-		}
-	}
-}
-
 // nextAssignmentLocked pairs the earliest queued waiter that can start now with its
 // best-fitting free units (one per member), or (nil, nil). It considers every free
 // unit so a waiter needing a later unit's capabilities still activates while an
@@ -1302,7 +1141,7 @@ func (m *Manager) reconcileLocked(ctx context.Context) {
 func (m *Manager) nextAssignmentLocked() ([]*runner.Unit, *api.Reservation) {
 	// Cordoned for maintenance: never promote a queued reservation to active. Waiters
 	// keep their positions and activate once uncordoned; active ones drain naturally.
-	if m.cordoned {
+	if m.cordoned || m.closing {
 		return nil, nil
 	}
 	// --planner=on: place by the plan (plan.go); off/shadow: greedy, below.
@@ -1450,6 +1289,7 @@ func (m *Manager) removeLocked(id string) {
 }
 
 func (m *Manager) hookFirstActive(ctx context.Context) {
+	m.hostUp = true
 	if m.hook == nil {
 		return
 	}
@@ -1459,6 +1299,7 @@ func (m *Manager) hookFirstActive(ctx context.Context) {
 }
 
 func (m *Manager) hookAllIdle(ctx context.Context) {
+	m.hostUp = false
 	if m.hook == nil {
 		return
 	}
