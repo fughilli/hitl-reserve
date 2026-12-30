@@ -89,6 +89,35 @@ type crashBench struct {
 	clk   *fakeClock
 	m     *Manager
 	bootN int
+	// up is the host's uptime (/proc/uptime): it follows b.advance and starts over at boot.
+	up time.Duration
+}
+
+// advance lets d pass: on the date and on the uptime.
+func (b *crashBench) advance(d time.Duration) {
+	b.clk.advance(d)
+	b.up += d
+	b.writeUp()
+}
+
+func (b *crashBench) writeUp() {
+	if err := os.WriteFile(filepath.Join(b.dir, "uptime"), []byte(fmt.Sprintf("%.2f 1.00\n", b.up.Seconds())), 0o644); err != nil {
+		b.t.Fatal(err)
+	}
+}
+
+// run: the host runs at 70 °C for d (one step, then a reading that saves the running time).
+func (b *crashBench) run(d time.Duration) {
+	b.temps(70, 15*time.Second)
+	b.advance(d)
+	b.temps(70, 15*time.Second)
+}
+
+// ready: every DUT checked and 31 min cool.
+func (b *crashBench) ready() {
+	b.probe("c6-a", nil)
+	b.probe("c5-a", nil)
+	b.temps(70, 31*time.Minute)
 }
 
 func newCrashBench(t *testing.T) *crashBench {
@@ -102,6 +131,8 @@ func newCrashBench(t *testing.T) *crashBench {
 
 func (b *crashBench) boot() {
 	b.bootN++
+	b.up = 20 * time.Second
+	b.writeUp()
 	if err := os.WriteFile(filepath.Join(b.dir, "boot_id"), []byte(fmt.Sprintf("boot-%d\n", b.bootN)), 0o644); err != nil {
 		b.t.Fatal(err)
 	}
@@ -110,7 +141,8 @@ func (b *crashBench) boot() {
 func (b *crashBench) start() {
 	b.m = New("rig", time.Hour, newFakeRunner(), WithUnits(thermalBench()), WithClock(b.clk.now),
 		WithThermal(DefaultThermal), WithHealth(health.Thresholds{SuspendAfter: 1, ResumeAfter: 1}),
-		WithStateDir(filepath.Join(b.dir, "state")), WithCrashCordon(filepath.Join(b.dir, "boot_id")))
+		WithStateDir(filepath.Join(b.dir, "state")), WithCrashCordon(filepath.Join(b.dir, "boot_id")),
+		func(m *Manager) { m.uptimePath = filepath.Join(b.dir, "uptime") })
 }
 
 func (b *crashBench) probe(name string, err error) {
@@ -123,7 +155,7 @@ func (b *crashBench) probe(name string, err error) {
 
 // cool feeds a reading every 15 s for d.
 func (b *crashBench) temps(c float64, d time.Duration) {
-	for end := b.clk.now().Add(d); b.clk.now().Before(end); b.clk.advance(15 * time.Second) {
+	for end := b.clk.now().Add(d); b.clk.now().Before(end); b.advance(15 * time.Second) {
 		b.m.ObserveThermal(context.Background(), temp(c))
 	}
 }
@@ -201,12 +233,12 @@ func TestCrashCordonSecondCrashIsManual(t *testing.T) {
 	if b.m.Maintenance().Cordoned {
 		t.Fatal("first crash did not release itself")
 	}
-	b.clk.advance(3 * time.Hour)
+	b.run(3 * time.Hour)
 	b.boot() // down again, 3.5 h later
 	b.start()
 	b.probe("c6-a", nil)
 	b.probe("c5-a", nil)
-	b.temps(70, 2*time.Hour)
+	b.run(2 * time.Hour)
 	mt := b.m.Maintenance()
 	if !mt.Cordoned || !strings.Contains(mt.AutoRelease, "by hand") {
 		t.Fatalf("second crash in 24 h: %+v", mt)
@@ -219,7 +251,7 @@ func TestCrashCordonSecondCrashIsManual(t *testing.T) {
 	if b.m.Maintenance().Cordoned {
 		t.Fatal("manual release failed")
 	}
-	b.clk.advance(25 * time.Hour) // a crash a day later releases itself again
+	b.run(25 * time.Hour) // a crash a day later releases itself again
 	b.boot()
 	b.start()
 	b.probe("c6-a", nil)
@@ -227,5 +259,79 @@ func TestCrashCordonSecondCrashIsManual(t *testing.T) {
 	b.temps(70, 31*time.Minute)
 	if b.m.Maintenance().Cordoned {
 		t.Fatal("a crash 25 h later did not release itself")
+	}
+}
+
+// The date after a crash may be years off (no battery-backed clock) and jump once the time
+// is synced. Neither a date in the past nor one in the future changes any decision.
+func TestCrashCordonWrongDate(t *testing.T) {
+	for name, off := range map[string]time.Duration{"past": -14 * 365 * 24 * time.Hour, "future": 14 * 365 * 24 * time.Hour} {
+		t.Run(name, func(t *testing.T) {
+			b := &crashBench{t: t, dir: t.TempDir(), clk: newClock()}
+			b.boot()
+			b.start()
+			b.run(time.Hour)
+			b.clk.advance(off) // down, and back with the wrong date
+			b.boot()
+			b.start()
+			b.temps(70, 31*time.Minute)
+			if mt := b.m.Maintenance(); !mt.Cordoned || !strings.Contains(mt.AutoRelease, "self-check 0 of 2") {
+				t.Fatalf("released without a check: %+v", mt)
+			}
+			b.clk.advance(-off)         // the time is synced, then the DUTs are checked
+			b.temps(80, 15*time.Second) // (the 30 min start again: the real clock measures them monotonically, the fake one can't)
+			b.ready()
+			if mt := b.m.Maintenance(); mt.Cordoned {
+				t.Fatalf("cool and checked, but not released: %+v", mt)
+			}
+
+			b.run(2 * time.Hour) // down again 2 h later, date right
+			b.boot()
+			b.start()
+			b.ready()
+			if mt := b.m.Maintenance(); !mt.Cordoned || !strings.Contains(mt.AutoRelease, "second time") {
+				t.Fatalf("second crash missed: %+v", mt)
+			}
+			b.m.Uncordon(context.Background())
+
+			b.run(25 * time.Hour) // a day of running later, wrong date again
+			b.clk.advance(off)
+			b.boot()
+			b.start()
+			b.ready()
+			if mt := b.m.Maintenance(); mt.Cordoned {
+				t.Fatalf("crash after 25 h of running not released: %+v", mt)
+			}
+		})
+	}
+}
+
+// Running time adds up over planned reboots; an unreadable record means release by hand.
+func TestCrashCordonRunningTime(t *testing.T) {
+	b := newCrashBench(t)
+	b.ready()
+	for i := 0; i < 3; i++ { // 3 x 9 h, each ended by a planned reboot
+		b.run(9 * time.Hour)
+		b.m.StoppedCleanly()
+		b.boot()
+		b.start()
+	}
+	if b.m.Maintenance().Cordoned {
+		t.Fatal("planned reboot cordoned")
+	}
+	b.boot()
+	b.start()
+	b.ready()
+	if mt := b.m.Maintenance(); mt.Cordoned {
+		t.Fatalf("27 h of running over 3 boots not counted: %+v", mt)
+	}
+	if err := os.WriteFile(filepath.Join(b.dir, "state", hostClockFile), []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b.boot()
+	b.start()
+	b.ready()
+	if mt := b.m.Maintenance(); !mt.Cordoned || !strings.Contains(mt.AutoRelease, "can't be read") {
+		t.Fatalf("damaged record: %+v", mt)
 	}
 }

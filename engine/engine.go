@@ -94,7 +94,10 @@ type Manager struct {
 	stateDir string
 	// crashBootIDPath, when set, enables the unclean-boot cordon (WithCrashCordon).
 	crashBootIDPath string
-	crash           *crashState // a maintenance window opened after the host went down
+	uptimePath      string          // "" = DefaultUptimePath
+	hostClock       *hostClock      // running time, nil without the crash cordon
+	probedNow       map[string]bool // components this process has probed
+	crash           *crashState     // a maintenance window opened after the host went down
 
 	// slow is the status from just before a runner Start/Stop that is running now (they
 	// take seconds, under mu); nil otherwise. See Status.
@@ -306,6 +309,9 @@ func New(host string, lease time.Duration, run runner.Runner, opts ...Option) *M
 	m.scarceMax = DefaultScarceMaxUnits
 	for _, o := range opts {
 		o(m)
+	}
+	if m.uptimePath == "" {
+		m.uptimePath = DefaultUptimePath
 	}
 	m.expandDomains()
 	for i := range m.units {

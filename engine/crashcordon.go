@@ -28,10 +28,11 @@ const DefaultBootIDPath = "/proc/sys/kernel/random/boot_id"
 // releases itself (crashAutoReleaseLocked) once it has stayed below the thermal resume
 // temperature for CrashReleaseCoolFor with every DUT passing its health self-check since it
 // came back; an unreadable temperature or a failed check keeps it in maintenance, and says so.
-// A second such crash within CrashManualWindow, or a host that was already in maintenance
+// A second such crash within CrashManualWindow of running time, or a host that was already in maintenance
 // when it went down, is released only by hand (POST /maintenance/release). A planned reboot
 // stops the daemon first (SIGTERM), so it comes back as it was. Needs a state dir;
-// bootIDPath is where the boot id is read ("" = DefaultBootIDPath).
+// bootIDPath is where the boot id is read ("" = DefaultBootIDPath). None of its decisions
+// uses the date: a host without a battery-backed clock can come back years off.
 func WithCrashCordon(bootIDPath string) Option {
 	return func(m *Manager) {
 		if bootIDPath == "" {
@@ -74,6 +75,7 @@ func (m *Manager) checkUncleanBoot() bool {
 	if err := os.MkdirAll(m.stateDir, 0o755); err != nil {
 		log.Printf("maintenance: mkdir state dir: %v", err)
 	}
+	m.loadHostClock(boot, unclean)
 	if err := os.WriteFile(p, []byte(boot+"\n"), 0o644); err != nil {
 		log.Printf("maintenance: write %s: %v", p, err)
 	}
@@ -92,20 +94,92 @@ func (m *Manager) StoppedCleanly() {
 
 // CrashReleaseCoolFor is how long a host that came back from going down must stay below the
 // thermal resume temperature (with its DUTs passing their self-check) before it releases its
-// own maintenance; CrashManualWindow: a second crash within it needs a manual release.
+// own maintenance; CrashManualWindow: a second crash within this much running time of the
+// host needs a manual release. Running time, not the date, which may be wrong after a crash;
+// time spent switched off doesn't count, so this errs on the side of a manual release.
 const (
 	CrashReleaseCoolFor = 30 * time.Minute
 	CrashManualWindow   = 24 * time.Hour
 )
 
 const (
-	crashFile    = "crash-cordon.json" // the current crash cordon (survives daemon restarts)
-	crashHistory = "crashes"           // when the host went down, one RFC3339 time per line
+	crashFile     = "crash-cordon.json" // the current crash cordon (survives daemon restarts)
+	hostClockFile = "host-clock.json"   // running time and the last crash (hostClock)
 )
+
+// DefaultUptimePath is the kernel's time since boot (Linux).
+const DefaultUptimePath = "/proc/uptime"
+
+// hostClockEvery is how often the running time is saved. A crash loses at most this much,
+// which only makes two crashes look closer together.
+const hostClockEvery = 5 * time.Minute
+
+// hostClock is the host's running time summed over its boots. It never uses the date.
+type hostClock struct {
+	BootID string        `json:"boot_id"`
+	Before time.Duration `json:"before_ns"` // total of the earlier boots
+	Up     time.Duration `json:"up_ns"`     // this boot, as last saved
+	// CrashAt is the running time at which the host last came back from going down (nil: never).
+	CrashAt *time.Duration `json:"crash_at_ns,omitempty"`
+
+	lost bool // the file was missing or unreadable although the daemon had run before
+}
+
+func (c *hostClock) total() time.Duration { return c.Before + c.Up }
+
+func readUptime(path string) (time.Duration, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	f := strings.Fields(string(raw))
+	if len(f) == 0 {
+		return 0, fmt.Errorf("%s: empty", path)
+	}
+	return time.ParseDuration(f[0] + "s")
+}
+
+// loadHostClock runs from New: it carries the running time over from the previous boot.
+func (m *Manager) loadHostClock(boot string, ranBefore bool) {
+	c := &hostClock{}
+	raw, err := os.ReadFile(filepath.Join(m.stateDir, hostClockFile))
+	if err == nil {
+		err = json.Unmarshal(raw, c)
+	}
+	if err != nil {
+		c = &hostClock{lost: ranBefore}
+	} else if c.BootID != boot {
+		c.Before, c.Up = c.total(), 0
+	}
+	c.BootID = boot
+	m.hostClock = c
+	m.tickHostClockLocked(true)
+}
+
+// tickHostClockLocked updates the running time and saves it every hostClockEvery.
+func (m *Manager) tickHostClockLocked(force bool) {
+	c := m.hostClock
+	if c == nil {
+		return
+	}
+	up, err := readUptime(m.uptimePath)
+	if err != nil {
+		log.Printf("maintenance: uptime unreadable: %v", err)
+		up = c.Up
+	}
+	if !force && up-c.Up < hostClockEvery {
+		return
+	}
+	c.Up = up
+	raw, _ := json.Marshal(c)
+	if err := writeFileAtomic(filepath.Join(m.stateDir, hostClockFile), raw); err != nil {
+		log.Printf("maintenance: save running time: %v", err)
+	}
+}
 
 // crashState is a maintenance window the daemon opened itself after the host went down.
 type crashState struct {
-	At         time.Time `json:"at"`
+	At         time.Time `json:"at"` // for display only: the date may be wrong then
 	ManualOnly bool      `json:"manual_only,omitempty"`
 	Why        string    `json:"why,omitempty"` // why manual only
 	// Components already suspended before the crash: their own health state decides them,
@@ -122,30 +196,19 @@ func (m *Manager) openCrashCordonLocked() {
 	if m.cordoned {
 		cs.ManualOnly, cs.Why = true, "the host was already in maintenance when it went down"
 	}
-	var prev []time.Time
-	if raw, err := os.ReadFile(filepath.Join(m.stateDir, crashHistory)); err == nil {
-		for _, l := range strings.Split(string(raw), "\n") {
-			if t, err := time.Parse(time.RFC3339, strings.TrimSpace(l)); err == nil {
-				prev = append(prev, t)
-			}
-		}
-	}
-	for _, t := range prev {
-		if now.Sub(t) < CrashManualWindow && !cs.ManualOnly {
+	if c := m.hostClock; c != nil {
+		switch {
+		case cs.ManualOnly:
+		case c.lost:
+			cs.ManualOnly, cs.Why = true, "the record of earlier crashes can't be read"
+		case c.CrashAt != nil && c.total()-*c.CrashAt < CrashManualWindow:
 			cs.ManualOnly = true
-			cs.Why = fmt.Sprintf("second time the host went down within %s (also %s)", CrashManualWindow, t.UTC().Format(time.RFC3339))
+			cs.Why = fmt.Sprintf("second time the host went down within %s of running time (%s since the last one)",
+				CrashManualWindow, (c.total() - *c.CrashAt).Truncate(time.Minute))
 		}
-	}
-	prev = append(prev, now)
-	if len(prev) > 20 {
-		prev = prev[len(prev)-20:]
-	}
-	var b strings.Builder
-	for _, t := range prev {
-		b.WriteString(t.UTC().Format(time.RFC3339) + "\n")
-	}
-	if err := os.WriteFile(filepath.Join(m.stateDir, crashHistory), []byte(b.String()), 0o644); err != nil {
-		log.Printf("maintenance: write crash history: %v", err)
+		at := c.total()
+		c.CrashAt = &at
+		m.tickHostClockLocked(true)
 	}
 	for name, rec := range m.healthRecs {
 		if rec.State == api.HealthSuspended {
@@ -204,6 +267,7 @@ func (m *Manager) loadCrashLocked() {
 // crashAutoReleaseLocked checks, after each temperature reading and each probe, whether a
 // crash cordon may lift itself; it lifts it, or says what it waits for.
 func (m *Manager) crashAutoReleaseLocked(ctx context.Context) {
+	m.tickHostClockLocked(false)
 	cs := m.crash
 	if cs == nil || !m.cordoned {
 		return
@@ -276,7 +340,7 @@ func (m *Manager) crashCoolLocked(now time.Time) string {
 }
 
 // crashSelfCheckLocked: "" when every DUT (not suspended before the crash) has passed a
-// health probe since the host came back and is ok; "stays: ..." when one failed;
+// health probe since this daemon started (so after the crash) and is ok; "stays: ..." when one failed;
 // "waiting: ..." while some are still unchecked.
 func (m *Manager) crashSelfCheckLocked(cs *crashState) string {
 	if !m.healthOn {
@@ -298,7 +362,7 @@ func (m *Manager) crashSelfCheckLocked(cs *crashState) string {
 			total++
 			rec := m.healthRecs[c.Name]
 			switch {
-			case rec.LastProbeAt.IsZero() || rec.LastProbeAt.Before(cs.At):
+			case !m.probedNow[c.Name]: // (not LastProbeAt: the date may have jumped)
 				unchecked = append(unchecked, c.Name)
 			case rec.History&1 != 0 || rec.State != api.HealthOK:
 				failed = append(failed, c.Name)

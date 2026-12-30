@@ -157,6 +157,10 @@ func (m *Manager) EndProbe(ctx context.Context, name, kind string, err error) {
 		old := m.healthRecs[name]
 		rec := m.healthTh.Observe(old, kind, err, now)
 		m.healthRecs[name] = rec
+		if m.probedNow == nil {
+			m.probedNow = map[string]bool{}
+		}
+		m.probedNow[name] = true
 		m.cProbes++
 		if err != nil {
 			m.cProbeFails++
