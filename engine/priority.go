@@ -356,6 +356,8 @@ func (m *Manager) annotateQueuedLocked(cp *api.Reservation, qm queueModel) {
 		cp.Blocked = api.BlockedSuspended
 	case m.cordoned:
 		cp.Blocked = api.BlockedCordoned
+	case m.thermalBlocksLocked():
+		cp.Blocked = api.BlockedHot
 	case len(cands) == 0, m.shapeUnservableLocked(cp.ID):
 		cp.Blocked = api.BlockedNoUnit
 	default:
@@ -441,7 +443,7 @@ func (m *Manager) QueueSummary() api.QueueSummary {
 				tq.Queued++
 			}
 		}
-		if !m.cordoned {
+		if !m.cordoned && !m.thermalBlocksLocked() { // a hot host promises no start time
 			tq.EtaNewSeconds = map[string]int{}
 			for _, c := range api.PriorityClasses {
 				va := now.Add(m.aging[c])

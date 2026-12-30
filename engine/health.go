@@ -157,6 +157,10 @@ func (m *Manager) EndProbe(ctx context.Context, name, kind string, err error) {
 		old := m.healthRecs[name]
 		rec := m.healthTh.Observe(old, kind, err, now)
 		m.healthRecs[name] = rec
+		if m.probedNow == nil {
+			m.probedNow = map[string]bool{}
+		}
+		m.probedNow[name] = true
 		m.cProbes++
 		if err != nil {
 			m.cProbeFails++
@@ -189,6 +193,7 @@ func (m *Manager) EndProbe(ctx context.Context, name, kind string, err error) {
 		}
 	}
 	m.reconcileLocked(ctx)
+	m.crashAutoReleaseLocked(ctx)
 }
 
 // gateUnitsLocked withholds the named units' components until each has passed a
@@ -287,6 +292,9 @@ func (m *Manager) describeSuspendedLocked(u *runner.Unit) string {
 // able to serve one of its members, or nil when every member has some unit that
 // is not down (or none at all: that is BlockedNoUnit, a different failure).
 func (m *Manager) rigDownLocked(r *api.Reservation) []string {
+	if m.thermalRigDownLocked() {
+		return []string{m.describeHotLocked()}
+	}
 	if !m.healthOn {
 		return nil
 	}
@@ -361,7 +369,7 @@ func (m *Manager) rigDownLocked(r *api.Reservation) []string {
 // could serve: state released, message "rig-down: ..." naming them. The snapshot
 // stays readable (GET /reservation/{id}) so the client reports the reason.
 func (m *Manager) failRigDownLocked() {
-	if !m.healthOn {
+	if !m.healthOn && !m.thermalRigDownLocked() {
 		return
 	}
 	var doomed []*api.Reservation
@@ -378,6 +386,9 @@ func (m *Manager) failRigDownLocked() {
 	for i, r := range doomed {
 		msg := ReasonRigDown + "every unit on " + m.host + " that can serve this request is down by the host's health checks: " +
 			strings.Join(whys[i], "; ")
+		if m.thermalRigDownLocked() {
+			msg = ReasonRigDown + m.host + " is " + strings.Join(whys[i], "; ")
+		}
 		log.Printf("health: reservation %s failed: %s", r.ID, msg)
 		v := m.viewLocked(r.ID)
 		v.State = api.StateReleased
@@ -420,6 +431,7 @@ func (m *Manager) Health() api.HealthReport {
 	}
 	rep.SuspendedUnits = m.suspendedUnitsLocked()
 	rep.AP = m.apViewLocked()
+	rep.Thermal = m.thermalViewLocked()
 	return rep
 }
 

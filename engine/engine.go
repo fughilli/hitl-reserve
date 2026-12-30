@@ -92,6 +92,12 @@ type Manager struct {
 	// stateDir is where the maintenance marker persists (empty = no persistence, the
 	// marker is kept in memory only — used by tests and marker-less deployments).
 	stateDir string
+	// crashBootIDPath, when set, enables the unclean-boot cordon (WithCrashCordon).
+	crashBootIDPath string
+	uptimePath      string          // "" = DefaultUptimePath
+	hostClock       *hostClock      // running time, nil without the crash cordon
+	probedNow       map[string]bool // components this process has probed
+	crash           *crashState     // a maintenance window opened after the host went down
 
 	// slow is the status from just before a runner Start/Stop that is running now (they
 	// take seconds, under mu); nil otherwise. See Status.
@@ -192,6 +198,7 @@ type Manager struct {
 
 	// The provisioning AP's health (aphealth.go): nil when the check is off.
 	ap         *health.APWatch
+	thermal    *thermalGuard // host temperature guard (thermal.go); nil = off
 	apCap      string
 	cAPSamples uint64
 	cAPFails   uint64
@@ -303,6 +310,9 @@ func New(host string, lease time.Duration, run runner.Runner, opts ...Option) *M
 	for _, o := range opts {
 		o(m)
 	}
+	if m.uptimePath == "" {
+		m.uptimePath = DefaultUptimePath
+	}
 	m.expandDomains()
 	for i := range m.units {
 		m.normalizeUnit(&m.units[i])
@@ -319,6 +329,12 @@ func New(host string, lease time.Duration, run runner.Runner, opts ...Option) *M
 		}
 	}
 	m.syncAvailLocked()
+	if m.checkUncleanBoot() {
+		m.openCrashCordonLocked() // (before the cordon: a cordon already on means manual only)
+		m.Cordon()                // persisted: survives further restarts until released
+	} else {
+		m.loadCrashLocked()
+	}
 	return m
 }
 
@@ -747,6 +763,7 @@ func (m *Manager) statusLocked() api.Status {
 		Domains:       m.domainsCopy(),
 		ScarceCaps:    m.scarceCapsLocked(),
 		Features:      m.featuresLocked(),
+		Thermal:       m.thermalViewLocked(),
 	}
 	s.QueueByClass = map[string]int{}
 	s.PriorityAgingSeconds = map[string]int{}
@@ -893,6 +910,8 @@ type MetricsSnapshot struct {
 	HealthCounters HealthCounters
 	// AP is the provisioning AP's health (aphealth.go); nil when not checked.
 	AP *APMetric
+	// Thermal is the host temperature guard; nil when off.
+	Thermal *ThermalMetric
 }
 
 // Metrics returns a MetricsSnapshot for /metrics.
@@ -962,6 +981,7 @@ func (m *Manager) Metrics() MetricsSnapshot {
 	}
 	snap.Health, snap.HealthCounters = m.healthMetricsLocked()
 	snap.AP = m.apMetricLocked()
+	snap.Thermal = m.thermalMetricLocked()
 	return snap
 }
 
@@ -1003,6 +1023,16 @@ func (m *Manager) Cordon() api.Maintenance {
 func (m *Manager) Uncordon(ctx context.Context) api.Maintenance {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.crash != nil { // released by hand
+		log.Printf("maintenance: crash cordon (host went down %s) released by hand", m.crash.At.UTC().Format(time.RFC3339))
+		m.crash = nil
+		m.saveCrashLocked()
+	}
+	m.uncordonLocked(ctx)
+	return m.maintenanceLocked()
+}
+
+func (m *Manager) uncordonLocked(ctx context.Context) {
 	if m.cordoned {
 		m.cordoned = false
 		if p := m.markerPath(); p != "" {
@@ -1022,7 +1052,6 @@ func (m *Manager) Uncordon(ctx context.Context) api.Maintenance {
 		}
 		m.reconcileLocked(ctx)
 	}
-	return m.maintenanceLocked()
 }
 
 // Maintenance returns the current cordon/drain snapshot.
@@ -1065,12 +1094,20 @@ func (m *Manager) maintenanceLocked() api.Maintenance {
 			queued++
 		}
 	}
-	return api.Maintenance{
+	mt := api.Maintenance{
 		Cordoned: m.cordoned,
 		Active:   active,
 		Queued:   queued,
 		Drained:  m.cordoned && active == 0,
 	}
+	if m.crash != nil && m.cordoned {
+		mt.HostWentDown = m.crash.At.UTC().Format(time.RFC3339)
+		mt.AutoRelease = m.crash.status
+		if mt.AutoRelease == "" && m.crash.ManualOnly {
+			mt.AutoRelease = "released only by hand: " + m.crash.Why
+		}
+	}
+	return mt
 }
 
 // --- locked helpers -------------------------------------------------------
@@ -1303,6 +1340,10 @@ func (m *Manager) nextAssignmentLocked() ([]*runner.Unit, *api.Reservation) {
 	// Cordoned for maintenance: never promote a queued reservation to active. Waiters
 	// keep their positions and activate once uncordoned; active ones drain naturally.
 	if m.cordoned {
+		return nil, nil
+	}
+	// Too hot (thermal.go): nothing starts until the host has cooled down.
+	if m.thermalBlocksLocked() {
 		return nil, nil
 	}
 	// --planner=on: place by the plan (plan.go); off/shadow: greedy, below.
